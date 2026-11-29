@@ -104,8 +104,8 @@ impl Backend {
         let mut mappings = saved_mappings.clone();
         discard_mobile_mappings(&mut mappings, &activities);
         let run = storage.read("run.json", json!({})).await?;
-        let local_http = http_client(Duration::from_secs(3))?;
-        let public_http = http_client(HTTP_TIMEOUT)?;
+        let local_http = http_client(Duration::from_secs(3), false)?;
+        let public_http = http_client(HTTP_TIMEOUT, true)?;
         if mappings != saved_mappings {
             storage.write("mappings.json", &mappings).await?;
         }
@@ -1050,16 +1050,16 @@ impl Cdp {
     }
 }
 
-fn http_client(duration: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .tls_built_in_native_certs(false)
+fn http_client(duration: Duration, use_system_proxy: bool) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5).min(duration))
         .timeout(duration)
-        .http1_only()
-        .build()
-        .map_err(|_| "建立网络客户端失败".to_owned())
+        .http1_only();
+    if !use_system_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|_| "建立网络客户端失败".to_owned())
 }
 
 async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, ApiError> {
@@ -2447,7 +2447,7 @@ mod tests {
             socket.read(&mut buffer).await.unwrap();
             socket.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://{redirect}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
         });
-        let response = http_client(Duration::from_secs(2))
+        let response = http_client(Duration::from_secs(2), false)
             .unwrap()
             .get(format!("http://{address}/"))
             .header(COOKIE, "fixture=private")
