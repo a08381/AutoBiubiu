@@ -205,7 +205,7 @@ impl Engine {
             wake: Notify::new(),
             port: AtomicU16::new(port),
             tick: Duration::from_secs(5),
-            buffer: 20.0,
+            buffer: 5.0,
         }))
     }
     pub async fn snapshot(&self) -> Value {

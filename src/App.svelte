@@ -119,7 +119,7 @@
     ? `正在加速 · ${platformLabel(run.group.platformId ?? PC_PLATFORM_ID)} · ${run.group.gameName}${run.group.access ? ` · ${accessLabels[run.group.access]}` : ''}`
     : run ? statusLabels[run.status] || run.status : '读取运行状态');
   const runDetail = $derived(run?.status === 'running' && run.group
-    ? `本组 ${run.group.tasks.length} 个任务 · 达标后等待 20 秒结算缓冲，再核对并领取`
+    ? `本组 ${run.group.tasks.length} 个任务 · 达标后等待 5 秒结算缓冲，再核对并领取`
     : run?.status === 'stopping' ? '正在等待当前请求结束并停止加速，请稍候。'
     : run?.status === 'completed' && rewards[0]?.prizeName
       ? [run.message, `最近获得：${rewards[0].prizeName}`].filter(Boolean).join(' · ')
@@ -712,7 +712,7 @@
     <label class="field" for="minutes">需要加速的分钟数</label>
     <input id="minutes" class="full" type="number" min="1" max="1440" step="0.5" bind:value={minutes}
       disabled={editingLocked} aria-describedby="minutes-help mapping-error" />
-    <p id="minutes-help" class="muted">1–1440 分钟，支持半分钟；另加 20 秒结算缓冲。</p>
+    <p id="minutes-help" class="muted">1–1440 分钟，支持半分钟；另加 5 秒结算缓冲。</p>
     <p id="mapping-error" class="error" role="alert">{mappingError}</p>
     <button type="submit" class="primary full" disabled={editingLocked || !currentGame}>{busyAction === 'mapping' ? '正在保存…' : '保存设置'}</button>
   </form>
