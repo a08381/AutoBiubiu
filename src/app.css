@@ -73,7 +73,7 @@ h1, h2, h3, h4 { color: var(--text); }
 h2 { margin: 0; font-size: 14px; font-weight: 600; }
 p { margin: 0; }
 .primary { background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, white), var(--accent)); color: var(--on-accent); font-weight: 600; border-color: color-mix(in srgb, var(--accent) 78%, #000); box-shadow: 0 4px 10px color-mix(in srgb, var(--accent) 30%, transparent), 0 1px 0 #ffffff55 inset; }
-.primary:not(:disabled):hover { background: var(--accent-hover); box-shadow: 0 6px 14px color-mix(in srgb, var(--accent) 36%, transparent), 0 1px 0 #ffffff55 inset; }
+.primary:not(:disabled):hover { background: linear-gradient(180deg, color-mix(in srgb, var(--accent-hover) 88%, white), var(--accent-hover)); box-shadow: 0 6px 14px color-mix(in srgb, var(--accent) 36%, transparent), 0 1px 0 #ffffff55 inset; }
 .secondary { background: linear-gradient(180deg, var(--panel), var(--subtle)); border-color: var(--line); box-shadow: var(--shadow); }
 .secondary:not(:disabled):hover { background: var(--subtle); border-color: var(--muted); }
 .text-button, .icon-button { color: var(--muted); }
