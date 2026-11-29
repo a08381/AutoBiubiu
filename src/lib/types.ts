@@ -129,6 +129,7 @@ export interface RunState {
   group: TaskGroup | null;
   elapsed: number;
   message?: string;
+  membershipEarned?: string;
   ownedGameId?: number | null;
   cleanupError?: string | null;
   day?: string;

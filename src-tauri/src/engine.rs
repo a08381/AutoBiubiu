@@ -573,6 +573,11 @@ impl Engine {
         .await?;
         self.log(format!("开始执行 {} 组游戏任务", groups.len()), "info")
             .await?;
+        let started_at = self.run.lock().await["startedAt"]
+            .as_i64()
+            .unwrap_or_else(now_ms);
+        let membership_at_start =
+            self.service.lock().await.snapshot()["membership"]["expiresAt"].as_i64();
         // 已经可以领取的任务和现有抽奖次数不需要加速，也可能发放会员时长。
         let mut pending = Vec::new();
         for group in groups {
@@ -589,6 +594,9 @@ impl Engine {
         }
         let completed = self.execute_pending(&mut pending).await?;
         self.assert_running().await?;
+        let membership_at_end = self.queue_membership().await?;
+        let membership_message =
+            membership_completion_message(started_at, membership_at_start, membership_at_end);
         let message = if pending.is_empty() {
             "本轮执行结束，请查看任务与奖品记录".to_owned()
         } else {
@@ -601,8 +609,10 @@ impl Engine {
             r["status"] = json!("completed");
             r["group"] = Value::Null;
             r["message"] = json!(message);
+            r["membershipEarned"] = json!(membership_message);
         })
         .await?;
+        self.log(membership_message, "info").await?;
         self.log(message, if pending.is_empty() { "info" } else { "warn" })
             .await?;
         Ok(completed && pending.is_empty())
@@ -1171,6 +1181,26 @@ fn prize_name(value: &Value) -> &str {
         .find_map(|key| value[key].as_str().filter(|s| !s.is_empty()))
         .unwrap_or("")
 }
+fn membership_completion_message(
+    started_at: i64,
+    membership_at_start: Option<i64>,
+    membership_at_end: Option<i64>,
+) -> String {
+    let baseline = membership_at_start
+        .filter(|expires_at| *expires_at > started_at)
+        .unwrap_or(started_at);
+    let hours = membership_at_end
+        .map(|expires_at| expires_at.saturating_sub(baseline).max(0) / 3_600_000)
+        .unwrap_or(0);
+    if hours < 24 {
+        return format!("活动完成！你本次运行共获得 {hours} 小时会员时长");
+    }
+    format!(
+        "活动完成！你本次运行共获得 {} 天 {} 小时会员时长",
+        hours / 24,
+        hours % 24
+    )
+}
 fn restore_run(saved: Value) -> Result<Value, String> {
     if !saved.is_object() {
         return Err("运行记录格式无效，请检查 run.json".to_owned());
@@ -1196,6 +1226,31 @@ fn restore_run(saved: Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_message_reports_only_confirmed_membership_extension() {
+        let started_at = 1_000_000;
+        assert_eq!(
+            membership_completion_message(
+                started_at,
+                Some(started_at + 10 * 86_400_000),
+                Some(started_at + 12 * 86_400_000 + 3_600_000),
+            ),
+            "活动完成！你本次运行共获得 2 天 1 小时会员时长"
+        );
+        assert_eq!(
+            membership_completion_message(started_at, None, Some(started_at + 3_600_000 - 1)),
+            "活动完成！你本次运行共获得 0 小时会员时长"
+        );
+        assert_eq!(
+            membership_completion_message(started_at, None, Some(started_at + 23 * 3_600_000)),
+            "活动完成！你本次运行共获得 23 小时会员时长"
+        );
+        assert_eq!(
+            membership_completion_message(started_at, Some(started_at), None),
+            "活动完成！你本次运行共获得 0 小时会员时长"
+        );
+    }
 
     #[test]
     fn execution_dates_match_planner_numeric_string_semantics() {

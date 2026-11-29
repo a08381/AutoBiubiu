@@ -489,6 +489,13 @@
         </section>
       {/if}
 
+      {#if run?.status === 'completed' && run.membershipEarned}
+        <section class="banner completion-banner" role="status" aria-label="活动完成提示">
+          <Icon name="check" size={20} />
+          <div class="banner-copy"><strong>{run.membershipEarned}</strong></div>
+        </section>
+      {/if}
+
       {#if latestUpdate && latestUpdate.latestVersion !== dismissedVersion}
         <UpdateBanner update={latestUpdate} onopen={openLatestRelease}
           onclose={() => { dismissedVersion = latestUpdate?.latestVersion ?? ''; }} />
