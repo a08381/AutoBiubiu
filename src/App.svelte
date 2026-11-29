@@ -624,16 +624,28 @@
           <h2 class="settings-section-title">应用与数据</h2>
           <div class="setting-row"><span class="setting-icon"><Icon name="folder" size={21} /></span><div class="setting-copy"><h3>本机记录目录</h3><p class="data-directory">{snapshot?.dataDir || '正在读取目录…'}</p></div><button type="button" class="secondary" disabled={utilityBusy !== null} onclick={() => utility('directory')}>打开目录</button></div>
           <div class="setting-row"><span class="setting-icon"><Icon name="power" size={21} /></span><div class="setting-copy"><h3 id="shutdown-label">任务完成后自动关机</h3><p>本轮正常完成、停止加速并保存记录后，调用 shutdown.exe /s /t 30，30 秒后关机；手动停止、出错或任务未执行时不触发。</p></div>
-            <input type="checkbox" aria-labelledby="shutdown-label" checked={snapshot?.appSettings.shutdownAfterCompletion ?? false}
-              disabled={!snapshot || Boolean(stateError) || busyAction !== null || utilityBusy === 'exit'}
-              onchange={(event) => { if (snapshot) void saveAppSettings({ ...snapshot.appSettings, shutdownAfterCompletion: event.currentTarget.checked }); }} />
+            <label class="switch-control" aria-label="任务完成后自动关机">
+              <input type="checkbox" aria-labelledby="shutdown-label" checked={snapshot?.appSettings.shutdownAfterCompletion ?? false}
+                disabled={!snapshot || Boolean(stateError) || busyAction !== null || utilityBusy === 'exit'}
+                onchange={(event) => { if (snapshot) void saveAppSettings({ ...snapshot.appSettings, shutdownAfterCompletion: event.currentTarget.checked }); }} />
+              <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+            </label>
           </div>
           <div class="setting-row"><span class="setting-icon"><Icon name="monitor" size={21} /></span><div class="setting-copy"><h3 id="close-label">关闭窗口时</h3><p>进入后台会收起到托盘并继续任务；直接退出时，若任务尚未完成会先询问确认。</p></div>
-            <select aria-labelledby="close-label" value={snapshot?.appSettings.closeBehavior ?? 'background'}
-              disabled={!snapshot || Boolean(stateError) || busyAction !== null || utilityBusy === 'exit'}
-              onchange={(event) => { if (snapshot) void saveAppSettings({ ...snapshot.appSettings, closeBehavior: event.currentTarget.value === 'exit' ? 'exit' : 'background' }); }}>
-              <option value="background">进入后台</option><option value="exit">直接退出</option>
-            </select>
+            <div class="close-options" aria-label="关闭窗口时">
+              <button type="button" class:active={(snapshot?.appSettings.closeBehavior ?? 'background') === 'background'}
+                aria-pressed={(snapshot?.appSettings.closeBehavior ?? 'background') === 'background'}
+                disabled={!snapshot || Boolean(stateError) || busyAction !== null || utilityBusy === 'exit'}
+                onclick={() => { if (snapshot) void saveAppSettings({ ...snapshot.appSettings, closeBehavior: 'background' }); }}>
+                <Icon name="monitor" size={15} />进入后台
+              </button>
+              <button type="button" class:active={(snapshot?.appSettings.closeBehavior ?? 'background') === 'exit'}
+                aria-pressed={(snapshot?.appSettings.closeBehavior ?? 'background') === 'exit'}
+                disabled={!snapshot || Boolean(stateError) || busyAction !== null || utilityBusy === 'exit'}
+                onclick={() => { if (snapshot) void saveAppSettings({ ...snapshot.appSettings, closeBehavior: 'exit' }); }}>
+                <Icon name="power" size={15} />直接退出
+              </button>
+            </div>
           </div>
           <div class="setting-row"><span class="setting-icon"><Icon name="clock" size={21} /></span><div class="setting-copy"><h3>计时与任务规则</h3><p>同平台、同游戏、同区服合并计时。手机端、邀请和游戏内任务需手动完成。</p></div></div>
           <div class="setting-row"><span class="setting-icon"><Icon name="power" size={21} /></span><div class="setting-copy"><h3>退出应用</h3><p>由桌面后台确认退出、停止加速并保存记录。</p></div><button type="button" class="secondary" disabled={utilityBusy !== null} onclick={() => utility('exit')}>{utilityBusy === 'exit' ? '正在退出…' : '退出应用'}</button></div>

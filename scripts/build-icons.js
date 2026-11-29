@@ -35,7 +35,7 @@ for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
     const dx = Math.max(52 - px, 0, px - 204), dy = Math.max(52 - py, 0, py - 204);
     if (dx * dx + dy * dy > 44 * 44 || px < 8 || px > 248 || py < 8 || py > 248) continue;
     covered++;
-    const rgb = insidePolygon(px, py, arrow) ? [16, 51, 43] : [123, 239, 203];
+    const rgb = insidePolygon(px, py, arrow) ? [76, 29, 149] : [238, 231, 255];
     for (let c = 0; c < 3; c++) color[c] += rgb[c];
   }
   const offset = y * (size * 4 + 1) + 1 + x * 4;
