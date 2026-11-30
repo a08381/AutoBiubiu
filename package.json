@@ -27,7 +27,7 @@
     "test:packaging": "node --test test/portable.test.mjs",
     "test:release": "node --test test/release.test.mjs",
     "tauri": "node scripts/tauri.mjs",
-    "pack": "node scripts/tauri.mjs build --no-bundle",
+    "pack": "node scripts/pack.mjs",
     "dist": "node scripts/dist.mjs",
     "dist:nsis": "node scripts/tauri.mjs build --bundles nsis",
     "build:icons": "node scripts/build-icons.js"

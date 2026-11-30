@@ -49,7 +49,7 @@ npm run dist:nsis             # 构建 NSIS 安装包
 | `npm run dist:nsis` | `src-tauri\target\release\bundle\nsis\` 下的安装包 |
 | `npm run build:icons` | 重新生成受版本控制的 PNG / ICO 图标 |
 
-`npm run dist` 需要在 Windows 上运行，使用系统自带的 Windows PowerShell / .NET 压缩，无需额外安装 ZIP 工具。它先构建当前源码的 release EXE，再生成仅含 `AutoBiubiu/AutoBiubiu.exe` 的 ZIP，校验解压内容与构建 EXE 的 SHA-256 一致后替换同名旧包；构建或压缩失败时保留旧包。版本号取自 `tauri.conf.json`，并核对其与 `package.json` 一致。设置 `CARGO_TARGET_DIR` 或 `CARGO_BUILD_TARGET` 时，产物放在对应 Cargo 输出目录的 `release` 下。
+`npm run dist` 需要在 Windows 上运行，使用系统自带的 Windows PowerShell / .NET 压缩，无需额外安装 ZIP 工具。它先构建当前源码的 release EXE，再生成仅含 `AutoBiubiu/AutoBiubiu.exe` 的 ZIP，校验解压内容与构建 EXE 的 SHA-256 一致后替换同名旧包；构建或压缩失败时保留旧包。成功后清理对应 Cargo target 中 `debug` 和 `release` 的 `build`、`deps` 中间目录，保留 EXE 与便携 ZIP。`npm run pack` 在成功构建后也执行同样清理。版本号取自 `tauri.conf.json`，并核对其与 `package.json` 一致。设置 `CARGO_TARGET_DIR` 或 `CARGO_BUILD_TARGET` 时，产物放在对应 Cargo 输出目录的 `release` 下。
 
 便携包不包含个人 `data`、配置、日志或 WebView2 运行时，详见 [记录与配置文件](data.md)。
 

@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { cleanBuildIntermediates } from './clean-build-intermediates.mjs';
 
 const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 
@@ -49,10 +50,11 @@ export async function buildPortable({ root = projectRoot, execute = run, env = p
     const result = await stat(candidate);
     if (!result.isFile() || result.size === 0) throw new Error('便携包生成失败：ZIP 为空');
     await rename(candidate, archive);
-    return archive;
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
+  await cleanBuildIntermediates({ root, env });
+  return archive;
 }
 
 async function main() {

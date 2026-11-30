@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { buildPortable } from '../scripts/dist.mjs';
+import { buildPack } from '../scripts/pack.mjs';
 
 const freshExe = Buffer.from('MZ-current-build');
 const oldZip = Buffer.from('previous portable ZIP');
@@ -57,6 +58,31 @@ function options(root, execute, extra = {}) {
   return { root, execute, env: {}, platform: 'win32', ...extra };
 }
 
+async function createIntermediates(root, target = 'target') {
+  const directories = [];
+  for (const profile of ['debug', 'release']) {
+    for (const kind of ['build', 'deps']) {
+      const directory = path.join(root, 'src-tauri', target, profile, kind);
+      await mkdir(directory, { recursive: true });
+      await writeFile(path.join(directory, 'stale-fixture'), 'intermediate');
+      directories.push(directory);
+    }
+  }
+  return directories;
+}
+
+async function assertRemoved(directories) {
+  for (const directory of directories) {
+    await assert.rejects(readdir(directory), { code: 'ENOENT' });
+  }
+}
+
+async function assertPresent(directories) {
+  for (const directory of directories) {
+    assert.deepEqual(await readdir(directory), ['stale-fixture']);
+  }
+}
+
 async function noTemporaryFiles(release) {
   assert.ok((await readdir(release)).every(name => !name.startsWith('.portable-')));
 }
@@ -65,7 +91,7 @@ test('npm dist produces portable ZIPs and preserves the NSIS command separately'
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.scripts.dist, 'node scripts/dist.mjs');
   assert.equal(pkg.scripts['dist:nsis'], 'node scripts/tauri.mjs build --bundles nsis');
-  assert.equal(pkg.scripts.pack, 'node scripts/tauri.mjs build --no-bundle');
+  assert.equal(pkg.scripts.pack, 'node scripts/pack.mjs');
   assert.match(pkg.scripts.test, /test:packaging/);
 });
 
@@ -85,6 +111,7 @@ test('keeps frontend, Tauri, Rust and lockfile application versions in sync', as
 
 test('builds first, reproduces the single-EXE folder layout, and excludes local data', async t => {
   const { root, release, archive } = await fixture(t);
+  const intermediates = await createIntermediates(root);
   const { execute, calls } = runner();
   assert.equal(await buildPortable(options(root, execute)), archive);
   assert.equal(calls.length, 2);
@@ -92,7 +119,26 @@ test('builds first, reproduces the single-EXE folder layout, and excludes local 
   assert.equal(calls[1].command, 'powershell.exe');
   assert.deepEqual(JSON.parse(await readFile(archive, 'utf8')), { entryName: 'AutoBiubiu/AutoBiubiu.exe', executable: freshExe.toString('utf8') });
   assert.equal(await readFile(path.join(release, 'data/settings.json'), 'utf8'), 'PRIVATE-FIXTURE-DO-NOT-PACK');
+  assert.deepEqual(await readFile(path.join(release, 'autobiubiu.exe')), freshExe);
+  await assertRemoved(intermediates);
   await noTemporaryFiles(release);
+});
+
+test('npm pack cleans both Cargo profiles after success and keeps the release EXE', async t => {
+  const { root, release } = await fixture(t);
+  const intermediates = await createIntermediates(root);
+  const { execute } = runner();
+  await buildPack({ root, execute, env: {} });
+  assert.deepEqual(await readFile(path.join(release, 'autobiubiu.exe')), freshExe);
+  await assertRemoved(intermediates);
+});
+
+test('pack leaves intermediates untouched when the build fails', async t => {
+  const { root } = await fixture(t);
+  const intermediates = await createIntermediates(root);
+  const { execute } = runner({ onBuild: () => { throw new Error('fixture build failed'); } });
+  await assert.rejects(buildPack({ root, execute, env: {} }), /fixture build failed/);
+  await assertPresent(intermediates);
 });
 
 test('uses the configured version rather than hardcoding the old archive name', async t => {
@@ -107,17 +153,21 @@ test('respects an explicit Cargo output directory and target without packing a s
   const { root, release } = await fixture(t);
   const { execute } = runner();
   const env = { CARGO_TARGET_DIR: 'custom target', CARGO_BUILD_TARGET: 'x86_64-pc-windows-msvc' };
+  const intermediates = await createIntermediates(root, 'custom target/x86_64-pc-windows-msvc');
   const archive = await buildPortable(options(root, execute, { env }));
   assert.equal(archive, path.join(root, 'src-tauri/custom target/x86_64-pc-windows-msvc/release/AutoBiubiu_0.3.2_portable.zip'));
   assert.deepEqual(await readFile(path.join(release, 'AutoBiubiu_0.3.2_portable.zip')), oldZip);
+  await assertRemoved(intermediates);
 });
 
 test('a failed build never packs the existing EXE or overwrites the previous ZIP', async t => {
   const { root, release, archive } = await fixture(t);
+  const intermediates = await createIntermediates(root);
   const { execute, calls } = runner({ onBuild: () => { throw new Error('fixture build failed'); } });
   await assert.rejects(buildPortable(options(root, execute)), /fixture build failed/);
   assert.equal(calls.length, 1);
   assert.deepEqual(await readFile(archive), oldZip);
+  await assertPresent(intermediates);
   await noTemporaryFiles(release);
 });
 
