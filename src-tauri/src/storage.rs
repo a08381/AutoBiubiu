@@ -49,6 +49,22 @@ impl Storage {
         }
     }
 
+    pub async fn read_events(&self) -> Result<String, String> {
+        let dir = self.dir.clone();
+        let guard = self.queue.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let _lock = directory_lock(&dir)?;
+            match fs::read_to_string(dir.join("events.jsonl")) {
+                Ok(contents) => Ok(contents),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+                Err(e) => Err(format!("读取事件日志失败：{e}")),
+            }
+        })
+        .await
+        .map_err(|e| format!("事件日志读取任务失败：{e}"))?
+    }
+
     pub async fn write(&self, name: &str, value: &Value) -> Result<(), String> {
         let path = self.path(name)?;
         let bytes = serde_json::to_vec_pretty(value).map_err(|e| format!("状态序列化失败：{e}"))?;
@@ -389,12 +405,28 @@ mod tests {
                 .await
                 .unwrap();
         }
+
         let text = fs::read_to_string(root.path().join("events.jsonl")).unwrap();
         assert_eq!(text.lines().count(), 3);
         assert!(!text.contains("secret"));
         for line in text.lines() {
             assert!(serde_json::from_str::<Value>(line).is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn missing_event_log_reads_as_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        assert_eq!(storage.read_events().await.unwrap(), "");
+        storage
+            .log(&json!({"time":1,"message":"test"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.read_events().await.unwrap(),
+            "{\"message\":\"test\",\"time\":1}\n"
+        );
     }
 
     #[tokio::test]

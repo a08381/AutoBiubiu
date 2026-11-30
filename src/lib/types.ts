@@ -108,6 +108,12 @@ export interface PrizeRecord {
   detail?: unknown;
 }
 
+export interface DurationHistoryRecord {
+  time: Timestamp;
+  membershipSeconds: number;
+  accelerationSeconds: number | null;
+}
+
 export interface PendingOperation {
   kind: string;
   activityId?: string;
@@ -130,6 +136,8 @@ export interface RunState {
   elapsed: number;
   message?: string;
   membershipEarned?: string;
+  acceleratedSecondsTotal?: number;
+  durationHistory?: DurationHistoryRecord[];
   ownedGameId?: number | null;
   cleanupError?: string | null;
   day?: string;

@@ -7,6 +7,7 @@ use crate::{
     storage::Storage,
 };
 use async_trait::async_trait;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -182,7 +183,19 @@ impl Engine {
         port: u16,
     ) -> Result<Arc<Self>, String> {
         let saved = storage.read("run.json", json!({})).await?;
-        let run = restore_run(saved)?;
+        let mut run = restore_run(saved)?;
+        if run["durationHistory"].as_array().is_some_and(Vec::is_empty) {
+            let history = import_legacy_membership_history(
+                &storage.read_events().await?,
+                run["results"]
+                    .as_array()
+                    .expect("restore_run validates results"),
+            )?;
+            if !history.is_empty() {
+                run["durationHistory"] = json!(history);
+                storage.write("run.json", &run).await?;
+            }
+        }
         let app_settings = serde_json::from_value(
             storage
                 .read("app-settings.json", json!(AppSettings::default()))
@@ -336,6 +349,7 @@ impl Engine {
                     r["startedAt"] = json!(now_ms());
                     r["group"] = Value::Null;
                     r["elapsed"] = json!(0);
+                    r["acceleratedSecondsTotal"] = json!(0);
                 })
                 .await?;
                 self.busy.store(true, Ordering::SeqCst);
@@ -595,6 +609,8 @@ impl Engine {
         let completed = self.execute_pending(&mut pending).await?;
         self.assert_running().await?;
         let membership_at_end = self.queue_membership().await?;
+        let membership_seconds =
+            membership_earned_seconds(started_at, membership_at_start, membership_at_end);
         let membership_message =
             membership_completion_message(started_at, membership_at_start, membership_at_end);
         let message = if pending.is_empty() {
@@ -605,11 +621,22 @@ impl Engine {
                 pending.len()
             )
         };
+        let acceleration_seconds = self.run.lock().await["acceleratedSecondsTotal"]
+            .as_f64()
+            .unwrap_or(0.0);
         self.change(|r| {
             r["status"] = json!("completed");
             r["group"] = Value::Null;
             r["message"] = json!(message);
             r["membershipEarned"] = json!(membership_message);
+            r["durationHistory"]
+                .as_array_mut()
+                .expect("restore_run initializes duration history")
+                .push(json!({
+                    "time": now_ms(),
+                    "membershipSeconds": membership_seconds,
+                    "accelerationSeconds": acceleration_seconds,
+                }));
         })
         .await?;
         self.log(membership_message, "info").await?;
@@ -874,6 +901,9 @@ impl Engine {
         let mut wall = now_ms();
         let mut mono = Instant::now();
         let mut elapsed = 0.0;
+        let total_before = self.run.lock().await["acceleratedSecondsTotal"]
+            .as_f64()
+            .unwrap_or(0.0);
         let mut completed = true;
         while !pending.is_empty() {
             self.assert_running().await?;
@@ -896,7 +926,11 @@ impl Engine {
             wall = next_wall;
             mono = next_mono;
             previous = current;
-            self.change(|r| r["elapsed"] = json!(elapsed)).await?;
+            self.change(|r| {
+                r["elapsed"] = json!(elapsed);
+                r["acceleratedSecondsTotal"] = json!(total_before + elapsed);
+            })
+            .await?;
             for i in (0..pending.len()).rev() {
                 if elapsed < pending[i]["seconds"].as_f64().ok_or("任务时长无效")? + self.buffer
                 {
@@ -1186,12 +1220,8 @@ fn membership_completion_message(
     membership_at_start: Option<i64>,
     membership_at_end: Option<i64>,
 ) -> String {
-    let baseline = membership_at_start
-        .filter(|expires_at| *expires_at > started_at)
-        .unwrap_or(started_at);
-    let hours = membership_at_end
-        .map(|expires_at| expires_at.saturating_sub(baseline).max(0) / 3_600_000)
-        .unwrap_or(0);
+    let hours =
+        membership_earned_seconds(started_at, membership_at_start, membership_at_end) / 3600;
     if hours < 24 {
         return format!("活动完成！你本次运行共获得 {hours} 小时会员时长");
     }
@@ -1201,17 +1231,133 @@ fn membership_completion_message(
         hours % 24
     )
 }
+
+fn membership_earned_seconds(
+    started_at: i64,
+    membership_at_start: Option<i64>,
+    membership_at_end: Option<i64>,
+) -> i64 {
+    let baseline = membership_at_start
+        .filter(|expires_at| *expires_at > started_at)
+        .unwrap_or(started_at);
+    let hours = membership_at_end
+        .map(|expires_at| expires_at.saturating_sub(baseline).max(0) / 3_600_000)
+        .unwrap_or(0);
+    hours * 3600
+}
+
+fn import_legacy_membership_history(events: &str, results: &[Value]) -> Result<Vec<Value>, String> {
+    let prefix = "活动完成！你本次运行共获得 ";
+    let suffix = " 小时会员时长";
+    let mut history = Vec::new();
+    for (index, line) in events.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let event: Value = serde_json::from_str(line)
+            .map_err(|e| format!("读取旧时长日志第 {} 行失败：{e}", index + 1))?;
+        let Some(message) = event["message"].as_str() else {
+            continue;
+        };
+        let Some(duration) = message
+            .strip_prefix(prefix)
+            .and_then(|text| text.strip_suffix(suffix))
+        else {
+            continue;
+        };
+        let (days, hours) = match duration.split_once(" 天 ") {
+            Some((days, hours)) => (days.parse::<i64>().ok(), hours.parse::<i64>().ok()),
+            None => (Some(0), duration.parse::<i64>().ok()),
+        };
+        let Some(seconds) = days
+            .zip(hours)
+            .filter(|(days, hours)| *days >= 0 && *hours >= 0 && (*days == 0 || *hours < 24))
+            .and_then(|(days, hours)| days.checked_mul(24)?.checked_add(hours)?.checked_mul(3600))
+        else {
+            continue;
+        };
+        let Some(time) = event["time"]
+            .as_i64()
+            .filter(|time| (0..=253_402_271_999_999).contains(time))
+        else {
+            continue;
+        };
+        history.push(json!({
+            "time": time,
+            "membershipSeconds": seconds,
+            "accelerationSeconds": null,
+        }));
+    }
+    if history.is_empty() {
+        let duration = Regex::new(r"(\d+)\s*(天|日|小时|时|分钟|分)")
+            .map_err(|e| format!("会员奖品时长格式无效：{e}"))?;
+        for result in results {
+            let Some(name) = result["prizeName"]
+                .as_str()
+                .filter(|name| name.contains("会员"))
+            else {
+                continue;
+            };
+            let seconds = duration
+                .captures_iter(name)
+                .try_fold(0_i64, |total, capture| {
+                    let value = capture[1].parse::<i64>().ok()?;
+                    let multiplier = match &capture[2] {
+                        "天" | "日" => 86_400,
+                        "小时" | "时" => 3_600,
+                        "分钟" | "分" => 60,
+                        _ => return None,
+                    };
+                    total.checked_add(value.checked_mul(multiplier)?)
+                });
+            let Some(seconds) = seconds.filter(|seconds| *seconds > 0) else {
+                continue;
+            };
+            let Some(time) = result["time"]
+                .as_i64()
+                .filter(|time| (0..=253_402_271_999_999).contains(time))
+            else {
+                continue;
+            };
+            history.push(json!({
+                "time": time,
+                "membershipSeconds": seconds,
+                "accelerationSeconds": null,
+            }));
+        }
+    }
+    history.sort_by_key(|record| record["time"].as_i64().unwrap());
+    Ok(history)
+}
+
 fn restore_run(saved: Value) -> Result<Value, String> {
     if !saved.is_object() {
         return Err("运行记录格式无效，请检查 run.json".to_owned());
     }
-    let mut run = json!({"status":"idle","logs":[],"results":[],"pending":null,"group":null,"elapsed":0,
-        "ownedGameId":null,"cleanupError":null});
+    let mut run = json!({"status":"idle","logs":[],"results":[],"durationHistory":[],"pending":null,"group":null,"elapsed":0,
+        "acceleratedSecondsTotal":0,"ownedGameId":null,"cleanupError":null});
     run.as_object_mut()
         .unwrap()
         .extend(saved.as_object().unwrap().clone());
-    if !run["logs"].is_array() || !run["results"].is_array() {
-        return Err("运行记录的日志或奖品格式无效".to_owned());
+    if !run["logs"].is_array() || !run["results"].is_array() || !run["durationHistory"].is_array() {
+        return Err("运行记录的日志、奖品或时长格式无效".to_owned());
+    }
+    let valid_seconds = |value: &Value| {
+        value
+            .as_f64()
+            .is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0)
+    };
+    if !valid_seconds(&run["acceleratedSecondsTotal"])
+        || !run["durationHistory"].as_array().is_some_and(|history| {
+            history.iter().all(|record| {
+                record["time"].as_i64().is_some()
+                    && valid_seconds(&record["membershipSeconds"])
+                    && (record["accelerationSeconds"].is_null()
+                        || valid_seconds(&record["accelerationSeconds"]))
+            })
+        })
+    {
+        return Err("运行记录的时长数据无效".to_owned());
     }
     if matches!(
         run["status"].as_str(),
@@ -1239,6 +1385,14 @@ mod tests {
             "活动完成！你本次运行共获得 2 天 1 小时会员时长"
         );
         assert_eq!(
+            membership_earned_seconds(
+                started_at,
+                Some(started_at + 10 * 86_400_000),
+                Some(started_at + 12 * 86_400_000 + 3_600_000),
+            ),
+            49 * 3600
+        );
+        assert_eq!(
             membership_completion_message(started_at, None, Some(started_at + 3_600_000 - 1)),
             "活动完成！你本次运行共获得 0 小时会员时长"
         );
@@ -1249,6 +1403,46 @@ mod tests {
         assert_eq!(
             membership_completion_message(started_at, Some(started_at), None),
             "活动完成！你本次运行共获得 0 小时会员时长"
+        );
+    }
+
+    #[test]
+    fn legacy_membership_logs_import_without_inventing_acceleration_time() {
+        let events = [
+            json!({"time":1_767_000_000_000_i64,"message":"活动完成！你本次运行共获得 2 天 1 小时会员时长"}).to_string(),
+            json!({"time":1_767_000_000_100_i64,"message":"开始加速 测试游戏"}).to_string(),
+            json!({"time":1_767_000_000_200_i64,"message":"活动完成！你本次运行共获得 0 小时会员时长"}).to_string(),
+        ]
+        .join("\n");
+        assert_eq!(
+            Value::Array(
+                import_legacy_membership_history(
+                    &events,
+                    &[json!({"time":1_767_000_000_300_i64,"prizeName":"全平台会员99小时"})],
+                )
+                .unwrap()
+            ),
+            json!([
+                {"time":1_767_000_000_000_i64,"membershipSeconds":49 * 3600,"accelerationSeconds":null},
+                {"time":1_767_000_000_200_i64,"membershipSeconds":0,"accelerationSeconds":null}
+            ])
+        );
+    }
+
+    #[test]
+    fn legacy_membership_prizes_are_used_when_completion_summaries_are_missing() {
+        let results = [
+            json!({"time":1_767_000_000_000_i64,"prizeName":"全平台会员3小时"}),
+            json!({"time":1_767_000_000_100_i64,"prizeName":"3小时全平台会员"}),
+            json!({"time":1_767_000_000_200_i64,"prizeName":"游戏道具1小时"}),
+            json!({"time":1_767_000_000_300_i64,"prizeName":"会员权益"}),
+        ];
+        assert_eq!(
+            Value::Array(import_legacy_membership_history("", &results).unwrap()),
+            json!([
+                {"time":1_767_000_000_000_i64,"membershipSeconds":10_800,"accelerationSeconds":null},
+                {"time":1_767_000_000_100_i64,"membershipSeconds":10_800,"accelerationSeconds":null}
+            ])
         );
     }
 
@@ -1283,10 +1477,14 @@ mod tests {
     fn restores_saved_state_and_marks_interrupted_runs() {
         let saved = json!({
             "status":"running", "day":"2026-11-08", "pending":null,
-            "ownedGameId":42, "logs":[], "results":[], "message":"执行中"
+            "ownedGameId":42, "logs":[], "results":[], "message":"执行中",
+            "durationHistory":[{"time":1,"membershipSeconds":3600,"accelerationSeconds":12.5}],
+            "acceleratedSecondsTotal":12.5
         });
         let restored = restore_run(saved).unwrap();
         assert_eq!(restored["status"], "interrupted");
+        assert_eq!(restored["durationHistory"][0]["membershipSeconds"], 3600);
+        assert_eq!(restored["acceleratedSecondsTotal"], 12.5);
         assert_eq!(restored["ownedGameId"], 42);
         assert_eq!(
             restored["message"],
@@ -1297,6 +1495,10 @@ mod tests {
         assert_eq!(stopped["status"], "interrupted");
         let completed = restore_run(json!({"status":"completed","logs":[],"results":[]})).unwrap();
         assert_eq!(completed["status"], "completed");
+        assert!(restore_run(json!({"logs":[],"results":[],"durationHistory":null})).is_err());
+        assert!(
+            restore_run(json!({"logs":[],"results":[],"durationHistory":[{"time":1}]})).is_err()
+        );
     }
 
     #[test]
@@ -1558,6 +1760,60 @@ mod tests {
             .unwrap();
         engine
     }
+
+    #[tokio::test]
+    async fn automatically_imports_legacy_logs_only_when_trend_history_is_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        storage
+            .log(&json!({
+                "time":1_767_000_000_000_i64,
+                "message":"开始加速 测试游戏"
+            }))
+            .await
+            .unwrap();
+        storage
+            .write(
+                "run.json",
+                &json!({"results":[{
+                    "time":1_767_000_000_000_i64,
+                    "prizeName":"全平台会员3小时"
+                }]}),
+            )
+            .await
+            .unwrap();
+        let mock = Mock::new(1, 0);
+        let engine = Engine::new(Box::new(MockService(mock.clone())), storage.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.snapshot().await["run"]["durationHistory"],
+            json!([{
+                "time":1_767_000_000_000_i64,
+                "membershipSeconds":10_800,
+                "accelerationSeconds":null
+            }])
+        );
+
+        storage
+            .log(&json!({
+                "time":1_767_000_000_100_i64,
+                "message":"活动完成！你本次运行共获得 4 小时会员时长"
+            }))
+            .await
+            .unwrap();
+        let restored = Engine::new(Box::new(MockService(mock)), storage, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            restored.snapshot().await["run"]["durationHistory"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     async fn execute(engine: &Engine) -> bool {
         tokio::time::timeout(
             Duration::from_secs(3),

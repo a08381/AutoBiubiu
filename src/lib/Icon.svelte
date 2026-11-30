@@ -1,7 +1,7 @@
 <script lang="ts">
   export type IconName = 'activity' | 'gift' | 'logs' | 'settings' | 'refresh' | 'plus' | 'search'
     | 'play' | 'stop' | 'link' | 'folder' | 'power' | 'chevron' | 'clock' | 'check' | 'info'
-    | 'sun' | 'moon' | 'monitor' | 'minimize' | 'maximize' | 'restore' | 'close' | 'arrow' | 'game';
+    | 'sun' | 'moon' | 'monitor' | 'minimize' | 'maximize' | 'restore' | 'close' | 'arrow' | 'game' | 'trend';
   let { name, size = 18 }: { name: IconName; size?: number } = $props();
   const paths: Record<IconName, string> = {
     activity: 'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',
@@ -29,6 +29,7 @@
     close: 'm6 6 12 12 M6 18 18 6',
     arrow: 'M5 19 19 5 M7 5h12v12',
     game: 'M7 7h10c3 0 4 4 4 9 0 3-3 3-5-1H8c-2 4-5 4-5 1 0-5 1-9 4-9Z M6 11h4 M8 9v4 M16 11h.01 M18 13h.01',
+    trend: 'M3 3v18h18 M7 14l4-4 4 3 6-7 M16 6h5v5',
   };
 </script>
 

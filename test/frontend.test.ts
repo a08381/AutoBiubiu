@@ -21,6 +21,7 @@ import {
 } from '../src/lib/format';
 import type { Activity, ActivityTask, GameMapping } from '../src/lib/types';
 import { filterActivities, focusedActivity } from '../src/lib/workspace';
+import { buildDurationTrend, formatTrendDuration } from '../src/lib/durationTrend';
 import { render } from 'svelte/server';
 import MembershipInfo from '../src/lib/MembershipInfo.svelte';
 import ClientSettingsPanel from '../src/lib/ClientSettingsPanel.svelte';
@@ -132,6 +133,41 @@ describe('桌面活动工作区', () => {
     expect(filterActivities(activities, '抽奖', new Set(), false)).toEqual([activities[1]]);
     expect(filterActivities(activities, '签到', new Set(), false)).toEqual([activities[1]]);
     expect(filterActivities(activities, '不存在', new Set(), false)).toEqual([]);
+  });
+
+  describe('时长趋势汇总', () => {
+    const history = [
+      { time: Date.UTC(2026, 0, 4, 17), membershipSeconds: 7200, accelerationSeconds: 600 },
+      { time: Date.UTC(2026, 0, 11, 15), membershipSeconds: 3600, accelerationSeconds: 1200 },
+    ];
+    const now = Date.UTC(2026, 0, 11, 16);
+
+    it('按北京时间归日并只汇总最近 14 天', () => {
+      const trend = buildDurationTrend(history, 'day', now);
+      expect(trend).toHaveLength(14);
+      expect(trend.at(-8)).toMatchObject({ key: '2026-01-05', membershipSeconds: 7200, accelerationSeconds: 600 });
+      expect(trend.at(-2)).toMatchObject({ key: '2026-01-11', membershipSeconds: 3600, accelerationSeconds: 1200 });
+    });
+
+    it('按周一分组并格式化天、小时和分钟', () => {
+      const trend = buildDurationTrend(history, 'week', now);
+      expect(trend).toHaveLength(12);
+      expect(trend.at(-2)).toMatchObject({ key: '2026-01-05', membershipSeconds: 10800, accelerationSeconds: 1800 });
+      expect(formatTrendDuration(90_000)).toBe('1 天 1 小时');
+      expect(formatTrendDuration(5_400)).toBe('1 小时 30 分钟');
+    });
+
+    it('旧日志导入的加速时长保持不可用，而不是记成零', () => {
+      const trend = buildDurationTrend([
+        { time: Date.UTC(2026, 0, 4, 17), membershipSeconds: 7200, accelerationSeconds: null },
+      ], 'day', now);
+      expect(trend.at(-8)).toMatchObject({
+        key: '2026-01-05',
+        membershipSeconds: 7200,
+        accelerationSeconds: 0,
+        accelerationComplete: false,
+      });
+    });
   });
 
   it('筛选已选活动不会修改已有勾选或原始活动数组', () => {

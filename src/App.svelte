@@ -8,6 +8,7 @@
   import ClientSettingsPanel from './lib/ClientSettingsPanel.svelte';
   import UpdateBanner from './lib/UpdateBanner.svelte';
   import RecordList from './lib/RecordList.svelte';
+  import DurationTrend from './lib/DurationTrend.svelte';
   import { filterActivities, focusedActivity } from './lib/workspace';
   import { checkUpdate, dispatch, getState, openDataDir, openExternal, openLatestRelease, requestExit } from './lib/ipc';
   import {
@@ -41,18 +42,19 @@
   // 窗口重载和公开导入一律视为缓存。
   // 只有显式核对账号并读回最新状态后，才标记为已核对。
   let publicView = $state(true);
-  let page = $state<'activities' | 'rewards' | 'logs' | 'settings'>('activities');
+  let page = $state<'activities' | 'rewards' | 'logs' | 'trend' | 'settings'>('activities');
   let activityQuery = $state('');
   let onlySelected = $state(false);
   let focusedId = $state<string | null>(null);
   let theme = $state<'light' | 'dark' | 'system'>('light');
   let systemDark = $state(false);
   const dark = $derived(theme === 'dark' || (theme === 'system' && systemDark));
-  const pageTitles = { activities: '活动', rewards: '我的奖励', logs: '执行日志', settings: '设置' };
+  const pageTitles = { activities: '活动', rewards: '我的奖励', logs: '执行日志', trend: '时长趋势', settings: '设置' };
   const pageDescriptions = {
     activities: '整理活动，剩下的交给 AutoBiubiu。',
     rewards: '每一次收获，都好好留在这里。',
     logs: '查看本轮任务的执行过程与状态。',
+    trend: '按天或按周回看获得的会员时长与有效加速时长。',
     settings: '让这个小工具更合你的习惯。',
   };
 
@@ -455,6 +457,8 @@
         title="我的奖励" onclick={() => { page = 'rewards'; }}><Icon name="gift" size={22} /><span>奖励</span></button>
       <button type="button" class:current={page === 'logs'} aria-current={page === 'logs' ? 'page' : undefined}
         title="执行日志" onclick={() => { page = 'logs'; }}><Icon name="logs" size={22} /><span>日志</span></button>
+      <button type="button" class:current={page === 'trend'} aria-current={page === 'trend' ? 'page' : undefined}
+        title="时长趋势" onclick={() => { page = 'trend'; }}><Icon name="trend" size={22} /><span>趋势</span></button>
       <div class="rail-spacer"></div>
       <button type="button" class:current={page === 'settings'} aria-current={page === 'settings' ? 'page' : undefined}
         title="设置" onclick={() => { page = 'settings'; }}><Icon name="settings" size={22} /><span>设置</span></button>
@@ -615,6 +619,8 @@
           <!-- svelte-ignore a11y_no_noninteractive_tabindex (完整记录独立滚动，保留键盘访问) -->
           <div class="records-content" tabindex="0" role="region" aria-label={pageTitles[page]}><RecordList kind={page} {logs} {rewards} /></div>
         </section>
+      {:else if page === 'trend'}
+        <DurationTrend history={run?.durationHistory ?? []} />
       {:else}
         <section class="settings-page" aria-labelledby="page-title">
           <ClientSettingsPanel settings={snapshot?.clientSettings} locked={editingLocked} saving={busyAction === 'client-settings'}
