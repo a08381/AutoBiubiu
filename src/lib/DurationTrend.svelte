@@ -14,7 +14,7 @@
   }
 </script>
 
-<section class="trend-page" aria-label="时长趋势">
+<section class="trend-page page-enter" aria-label="时长趋势">
   <div class="trend-toolbar">
     <div><strong>{range === 'day' ? '最近 14 天' : '最近 12 周'}</strong><span>北京时间 · 仅统计已完成轮次</span></div>
     <div class="theme-options" aria-label="趋势时间范围">

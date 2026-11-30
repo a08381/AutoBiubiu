@@ -255,7 +255,9 @@
     mainError = '';
     try {
       await dispatch({ action: 'app-settings', payload: settings });
-      if (mounted && !await refreshAfterAction()) report('设置已保存，但最新状态尚未读回。');
+      if (!mounted) return;
+      if (stateRequest) await stateRequest;
+      if (mounted && snapshot) snapshot = { ...snapshot, appSettings: settings };
     } catch (error: unknown) {
       report(error);
     } finally {
@@ -527,7 +529,7 @@
       {/if}
 
       {#if page === 'activities'}
-        <div class="command-bar" aria-label="活动操作">
+        <div class="command-bar page-enter" aria-label="活动操作">
           <div class="command-actions">
             <button type="button" class="secondary" disabled={editingLocked} onclick={showImport}><Icon name="plus" size={16} />导入链接</button>
             <button type="button" class="text-button" disabled={editingLocked} title="只刷新已保存活动的公开内容，不连接客户端"
@@ -540,7 +542,7 @@
           <label class="activity-search"><Icon name="search" size={15} /><input type="search" bind:value={activityQuery} placeholder="搜索活动或游戏" aria-label="搜索活动或游戏" /></label>
         </div>
 
-        <div class="workbench">
+        <div class="workbench page-enter">
           <section class="activity-browser" aria-label="活动列表与详情">
             <div class="activity-list-pane">
               <div class="list-filter" aria-label="活动筛选">
@@ -613,7 +615,7 @@
           </aside>
         </div>
       {:else if page === 'rewards' || page === 'logs'}
-        <section class="records-page" aria-labelledby="page-title">
+        <section class="records-page page-enter" aria-labelledby="page-title">
           <div class="records-toolbar"><span>{page === 'logs' ? `本轮共 ${logs.length} 条记录` : `本轮共 ${rewards.length} 条奖励记录`}<span class="muted"> · 最新记录在前</span></span>
             <button type="button" class="secondary" disabled={utilityBusy !== null} onclick={() => utility('directory')}><Icon name="folder" size={16} />打开记录目录</button></div>
           <!-- svelte-ignore a11y_no_noninteractive_tabindex (完整记录独立滚动，保留键盘访问) -->
@@ -622,7 +624,7 @@
       {:else if page === 'trend'}
         <DurationTrend history={run?.durationHistory ?? []} />
       {:else}
-        <section class="settings-page" aria-labelledby="page-title">
+        <section class="settings-page page-enter" aria-labelledby="page-title">
           <ClientSettingsPanel settings={snapshot?.clientSettings} locked={editingLocked} saving={busyAction === 'client-settings'}
             lockReason={run?.pending || run?.ownedGameId ? '请先核对待确认记录并停止遗留加速，再修改客户端设置。' : ''}
             onsave={(settings) => mutate({ action: 'client-settings', payload: settings })} />
