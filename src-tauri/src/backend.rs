@@ -635,14 +635,42 @@ impl Backend {
             return Err(format!("游戏搜索失败：{keyword}"));
         }
         let list = result["list"].as_array().ok_or("游戏搜索列表格式无效")?;
-        Ok(list
+        let candidates = list
             .iter()
             .filter(|game| {
                 game["gameInfo"]["platformId"].as_i64() == Some(platform)
                     && positive_integer(&game["gameInfo"]["gameId"]).is_some()
             })
             .cloned()
-            .collect())
+            .collect::<Vec<_>>();
+        if candidates.is_empty() && !list.is_empty() {
+            let raw_candidates = Value::Array(
+                list.iter()
+                    .map(|candidate| {
+                        let game = &candidate["gameInfo"];
+                        json!({
+                            "gameId":game["gameId"],
+                            "platformId":game["platformId"],
+                            "aliasName":game["aliasName"],
+                            "gameName":game["gameName"],
+                            "originName":game["originName"],
+                            "aliasSearchName":game["aliasSearchName"]
+                        })
+                    })
+                    .collect(),
+            );
+            let _ = self
+                .storage
+                .log(&json!({
+                    "time":domain::now_ms(),
+                    "level":"debug",
+                    "message":format!(
+                        "游戏搜索原始响应全部被过滤：keyword={keyword:?} requestedPlatform={platform} rawCandidates={raw_candidates}"
+                    )
+                }))
+                .await;
+        }
+        Ok(candidates)
     }
 
     pub(crate) async fn free_catalog(&mut self) -> Result<HashSet<i64>, String> {
@@ -706,15 +734,62 @@ impl Backend {
                 if query.is_empty() {
                     continue;
                 }
-                let cache_key = (query.clone(), platform);
-                if !cache.contains_key(&cache_key) {
-                    // 同名主机条目不能复用 PC 或另一主机平台的搜索结果。
-                    cache.insert(
-                        cache_key.clone(),
-                        self.search_raw(&query, platform).await.unwrap_or_default(),
-                    );
+                let mut matched_game = None;
+                let mut search_diagnostics = Vec::new();
+                for search_term in domain::game_search_terms(&query) {
+                    let cache_key = (search_term.clone(), platform);
+                    if !cache.contains_key(&cache_key) {
+                        // 同名主机条目不能复用 PC 或另一主机平台的搜索结果。
+                        match self.search_raw(&search_term, platform).await {
+                            Ok(games) => {
+                                cache.insert(cache_key.clone(), games);
+                            }
+                            Err(error) => {
+                                search_diagnostics
+                                    .push(format!("keyword={search_term:?} searchError={error:?}"));
+                                cache.insert(cache_key.clone(), Vec::new());
+                            }
+                        }
+                    }
+                    let candidates = &cache[&cache_key];
+                    search_diagnostics.push(format!(
+                        "keyword={search_term:?} candidates={}",
+                        Value::Array(
+                            candidates
+                                .iter()
+                                .map(|candidate| {
+                                    let game = &candidate["gameInfo"];
+                                    json!({
+                                        "gameId":game["gameId"],
+                                        "platformId":game["platformId"],
+                                        "aliasName":game["aliasName"],
+                                        "gameName":game["gameName"],
+                                        "originName":game["originName"],
+                                        "aliasSearchName":game["aliasSearchName"]
+                                    })
+                                })
+                                .collect()
+                        )
+                    ));
+                    matched_game = domain::choose_game(&query, candidates);
+                    if matched_game.is_some() {
+                        break;
+                    }
                 }
-                let Some(game) = domain::choose_game(&query, &cache[&cache_key]) else {
+                let Some(game) = matched_game else {
+                    let _ = self
+                        .storage
+                        .log(&json!({
+                            "time":domain::now_ms(),
+                            "level":"debug",
+                            "message":format!(
+                                "游戏自动匹配未命中：activityId={} taskId={} gameName={query:?} platformId={platform}; {}",
+                                domain::value_id(&activity["id"]),
+                                domain::value_id(&task["id"]),
+                                search_diagnostics.join("; ")
+                            )
+                        }))
+                        .await;
                     continue;
                 };
                 let traditional = text(&task["title"]).contains("繁中");
@@ -1959,6 +2034,95 @@ mod tests {
         );
         assert_eq!(plan["groups"].as_array().unwrap().len(), 2);
         assert_eq!(plan["totalSeconds"], 1200);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolution_expands_server_labeled_queries_and_rejects_conflicting_editions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let international = json!({"gameInfo":{"gameId":100,"platformId":6,
+                "aliasName":"示例游戏国际服","gameName":"Example Game",
+                "aliasSearchName":"示例游戏"}});
+            let generic = json!({"gameInfo":{"gameId":200,"platformId":6,
+                "aliasName":"示例游戏：新篇","gameName":"Example Game",
+                "aliasSearchName":"示例游戏"}});
+            let conflicting = json!({"gameInfo":{"gameId":300,"platformId":8,
+                "aliasName":"不存在的游戏国际服","gameName":"Example Game",
+                "aliasSearchName":"不存在的游戏"}});
+            for (expected_keyword, games) in [
+                ("示例游戏国服", vec![international.clone()]),
+                ("示例游戏", vec![international, generic]),
+                ("不存在的游戏国服", vec![conflicting.clone()]),
+                ("不存在的游戏", vec![conflicting]),
+            ] {
+                let request: Value =
+                    serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                        .unwrap();
+                let expression = text(&request["params"]["expression"]);
+                let call: Value = serde_json::from_str(
+                    expression
+                        .strip_prefix("window.ipc.send(")
+                        .unwrap()
+                        .strip_suffix(')')
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(call["command"], "search-game-list-combine");
+                assert_eq!(call["data"]["keyword"], expected_keyword);
+                assert_eq!(call["data"]["searchPlatformIds"], json!([6]));
+                ws.send(Message::Text(json!({"id":request["id"],"result":{"result":{"type":"object","value":{"success":true,"list":games}}}}).to_string().into())).await.unwrap();
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        storage
+            .write(
+                "activities.json",
+                &json!({"entries":[],"activities":[{"id":"example","tasks":[
+                    {"id":1,"type":7,"supported":true,"status":1,"seconds":600,
+                     "gameName":"示例游戏国服","platformId":6,"title":"加速《示例游戏国服》10min"},
+                    {"id":2,"type":7,"supported":true,"status":1,"seconds":600,
+                     "gameName":"不存在的游戏国服","platformId":6,"title":"加速《不存在的游戏国服》10min"}
+                ]}]}),
+            )
+            .await
+            .unwrap();
+        storage.write("mappings.json", &json!({})).await.unwrap();
+        let mut backend = Backend::new(storage.clone(), port, root.path().join("unused.exe"))
+            .await
+            .unwrap();
+        backend.cdp = Some(
+            Cdp::connect(
+                &format!("ws://127.0.0.1:{port}/devtools/page/fixture"),
+                port,
+            )
+            .await
+            .unwrap(),
+        );
+        backend.resolve_games().await.unwrap();
+        assert_eq!(backend.mappings["example:1"]["gameId"], 200);
+        assert_eq!(backend.mappings["example:1"]["platformId"], 6);
+        assert!(backend.mappings["example:2"].is_null());
+        let events = storage.read_events().await.unwrap();
+        let diagnostic = events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| {
+                text(&event["message"]).contains("游戏自动匹配未命中：activityId=example taskId=2")
+            })
+            .unwrap();
+        assert!(text(&diagnostic["message"]).contains("keyword=\"不存在的游戏国服\""));
+        let filtered_response = events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| text(&event["message"]).contains("游戏搜索原始响应全部被过滤"))
+            .unwrap();
+        assert!(text(&filtered_response["message"]).contains("\"gameId\":300"));
+        assert!(text(&filtered_response["message"]).contains("\"platformId\":8"));
         server.await.unwrap();
     }
 

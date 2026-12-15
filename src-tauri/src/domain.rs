@@ -12,6 +12,22 @@ pub const ROUTE: &str = "/activity/activityTemplate";
 
 const MOBILE_REASON: &str = "这是手机端加速任务，PC 客户端不计入";
 const REQUIREMENT_REASON: &str = "请在任务设置中指定游戏和加速分钟数";
+const CHINA_SERVER_MARKERS: &[&str] = &[
+    "中国大陆服",
+    "大陆服",
+    "中国服",
+    "国服",
+    "mainlandchina",
+    "chinaserver",
+];
+const INTERNATIONAL_SERVER_MARKERS: &[&str] = &[
+    "国际服务器",
+    "国际服",
+    "国际版",
+    "海外服",
+    "internationalserver",
+    "globalserver",
+];
 
 pub const PC_PLATFORM: i64 = 6;
 
@@ -337,13 +353,25 @@ pub fn simplify_activity(entry: &Value, info: &Value, config: &Value) -> Result<
 
 pub fn choose_game(name: &str, candidates: &[Value]) -> Option<Value> {
     let target = normalize_name(name);
+    let base_target = strip_server_edition(name);
     let primary: Vec<&Value> = candidates
         .iter()
         .filter(|candidate| {
             let game = &candidate["gameInfo"];
-            ["aliasName", "gameName", "originName"]
-                .iter()
-                .any(|key| normalize_name(&text_or_empty(game.get(*key))) == target)
+            let display_names = format!(
+                "{} {} {}",
+                text_or_empty(game.get("aliasName")),
+                text_or_empty(game.get("gameName")),
+                text_or_empty(game.get("originName"))
+            );
+            !server_edition_conflicts(name, &display_names)
+                && ["aliasName", "gameName", "originName"].iter().any(|key| {
+                    let candidate_name = text_or_empty(game.get(*key));
+                    let candidate_normalized = normalize_name(&candidate_name);
+                    candidate_normalized == target
+                        || (base_target != target
+                            && strip_server_edition(&candidate_name) == base_target)
+                })
         })
         .collect();
     if primary.len() == 1 {
@@ -352,19 +380,64 @@ pub fn choose_game(name: &str, candidates: &[Value]) -> Option<Value> {
     let exact: Vec<&Value> = candidates
         .iter()
         .filter(|candidate| {
+            let game = &candidate["gameInfo"];
+            let display_names = format!(
+                "{} {} {}",
+                text_or_empty(game.get("aliasName")),
+                text_or_empty(game.get("gameName")),
+                text_or_empty(game.get("originName"))
+            );
+            if server_edition_conflicts(name, &display_names) {
+                return false;
+            }
             text_or_empty(candidate["gameInfo"].get("aliasSearchName"))
                 .split(',')
-                .any(|alias| normalize_name(alias) == target)
+                .any(|alias| {
+                    normalize_name(alias) == target
+                        || (base_target != target && strip_server_edition(alias) == base_target)
+                })
         })
         .collect();
     if exact.len() == 1 {
         return Some(exact[0].clone());
     }
-    if candidates.len() == 1 {
-        Some(candidates[0].clone())
-    } else {
-        None
+    None
+}
+
+pub fn game_search_terms(name: &str) -> Vec<String> {
+    let base = strip_server_edition(name);
+    if base.is_empty() || base == normalize_name(name) {
+        return vec![name.to_owned()];
     }
+    vec![name.to_owned(), base]
+}
+
+fn strip_server_edition(name: &str) -> String {
+    let mut normalized = normalize_name(name);
+    for marker in CHINA_SERVER_MARKERS
+        .iter()
+        .chain(INTERNATIONAL_SERVER_MARKERS.iter())
+    {
+        normalized = normalized.replace(marker, "");
+    }
+    normalized
+}
+
+fn server_edition_conflicts(requested: &str, candidate: &str) -> bool {
+    let requested = normalize_name(requested);
+    let candidate = normalize_name(candidate);
+    (CHINA_SERVER_MARKERS
+        .iter()
+        .any(|marker| requested.contains(marker))
+        && INTERNATIONAL_SERVER_MARKERS
+            .iter()
+            .any(|marker| candidate.contains(marker)))
+        || (INTERNATIONAL_SERVER_MARKERS
+            .iter()
+            .any(|marker| requested.contains(marker))
+            && CHINA_SERVER_MARKERS
+                .iter()
+                .any(|marker| candidate.contains(marker)))
 }
 
 pub fn normalize_name(name: &str) -> String {
@@ -1255,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn choose_game_handles_aliases_origin_names_and_single_result() {
+    fn choose_game_handles_aliases_and_origin_names_without_guessing_single_results() {
         let candidates = [
             json!({"gameInfo":{"gameId":1,"gameName":"游戏一","originName":"Game One","aliasSearchName":"A,第一款"}}),
             json!({"gameInfo":{"gameId":2,"gameName":"游戏二","aliasSearchName":"B,第二款"}}),
@@ -1267,11 +1340,32 @@ mod tests {
             );
         }
         assert_eq!(
-            choose_game("不匹配", &candidates[..1]).unwrap(),
+            choose_game("游戏一", &candidates[..1]).unwrap(),
             candidates[0]
         );
+        assert!(choose_game("不匹配", &candidates[..1]).is_none());
         let duplicate = [candidates[0].clone(), candidates[0].clone()];
         assert!(choose_game("游戏一", &duplicate).is_none());
+    }
+
+    #[test]
+    fn game_search_terms_and_aliases_handle_server_labels_without_cross_matching() {
+        assert_eq!(
+            game_search_terms("示例游戏国服"),
+            vec!["示例游戏国服".to_owned(), "示例游戏".to_owned()]
+        );
+        assert_eq!(game_search_terms("示例游戏"), vec!["示例游戏".to_owned()]);
+        let candidates = [
+            json!({"gameInfo":{"gameId":1,"platformId":6,"aliasName":"示例游戏国际服",
+                "gameName":"Example Game","aliasSearchName":"示例游戏"}}),
+            json!({"gameInfo":{"gameId":2,"platformId":6,"aliasName":"示例游戏：新篇",
+                "gameName":"Example Game","aliasSearchName":"示例游戏"}}),
+        ];
+        assert_eq!(
+            choose_game("示例游戏国服", &candidates).unwrap()["gameInfo"]["gameId"],
+            2
+        );
+        assert!(choose_game("示例游戏国服", &candidates[..1]).is_none());
     }
 
     #[test]
