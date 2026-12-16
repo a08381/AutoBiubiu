@@ -608,19 +608,20 @@ impl Backend {
     }
 
     async fn private_info(&self, entry: &Value) -> Result<Value, String> {
-        let data = self
-            .request("", json!({"activityUuid":entry_id(entry)?}))
+        let id = entry_id(entry)?;
+        let info = read_active_info(|| self.request("", json!({"activityUuid":id})))
             .await
-            .map_err(|e| e.message)?;
-        let info = data
-            .get("activeInfo")
-            .filter(|value| value.is_object())
-            .ok_or("活动详情缺少 activeInfo")?;
+            .map_err(|error| {
+                format!(
+                    "{}（{id}）读取进度失败：{error}",
+                    text(&entry["activeName"])
+                )
+            })?;
         let config = info["frontMaterial"]
             .as_str()
             .and_then(|text| serde_json::from_str::<Value>(text).ok())
             .unwrap_or(json!({}));
-        domain::simplify_activity(entry, info, &config)
+        domain::simplify_activity(entry, &info, &config)
     }
 
     async fn search_raw(&mut self, keyword: &str, platform: i64) -> Result<Vec<Value>, String> {
@@ -1361,6 +1362,23 @@ fn percent_decode(value: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "活动 CSRF 编码无效".to_owned())
 }
 
+// 领取后的详情可能短暂缺失。只补读活动详情，领取和抽奖请求不能重发。
+async fn read_active_info<F>(mut read: impl FnMut() -> F) -> Result<Value, String>
+where
+    F: std::future::Future<Output = Result<Value, ApiError>>,
+{
+    for attempt in 0..2 {
+        if attempt > 0 {
+            sleep(Duration::from_secs(1)).await;
+        }
+        let mut data = read().await.map_err(|error| error.message)?;
+        if data["activeInfo"].is_object() {
+            return Ok(data["activeInfo"].take());
+        }
+    }
+    Err("连续两次未返回有效的活动详情（activeInfo）".to_owned())
+}
+
 fn api_data(result: &Value) -> Result<Value, ApiError> {
     if !result.is_object() {
         return Err(ApiError::unknown("活动接口响应格式无效，操作结果待核对"));
@@ -1745,6 +1763,41 @@ mod tests {
             api_data(&json!({"data":{"activeInfo":{}}})).unwrap(),
             json!({"activeInfo":{}})
         );
+    }
+
+    #[tokio::test]
+    async fn missing_activity_detail_is_read_once_more_but_api_errors_are_not_retried() {
+        use std::future::ready;
+
+        let mut responses = [
+            json!({"state":{"code":200},"data":{}}),
+            json!({"data":{"activeInfo":{"lotteryTicket":1}}}),
+        ]
+        .into_iter();
+        let info = read_active_info(|| ready(api_data(&responses.next().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(info["lotteryTicket"], 1);
+
+        let mut reads = 0;
+        let error = read_active_info(|| {
+            reads += 1;
+            ready(api_data(&json!({"data":{"activeInfo":null}})))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(reads, 2);
+        assert!(error.contains("activeInfo"));
+
+        reads = 0;
+        let error = read_active_info(|| {
+            reads += 1;
+            ready(api_data(&json!({"state":{"code":403,"msg":"访问失败"}})))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(reads, 1);
+        assert_eq!(error, "访问失败（403）");
     }
 
     #[test]

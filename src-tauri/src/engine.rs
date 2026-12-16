@@ -1084,24 +1084,23 @@ impl Engine {
             }
             self.mutation("claim", json!({"activityId":id,"taskId":task["taskId"]}))
                 .await?;
-            activity = self.refresh(id).await?;
+            let name = task["activityName"].as_str().unwrap_or(id);
+            let title = current["title"].as_str().unwrap_or("");
+            activity = self.refresh(id).await.map_err(|error| {
+                format!("已提交「{title}」的领取请求，但核对失败：{error}。请在官方活动页核对结果")
+            })?;
             let confirmed = activity["tasks"]
                 .as_array()
                 .and_then(|ts| ts.iter().find(|t| t["id"] == task["taskId"]));
             if !claim_confirmed(confirmed, &current, &activity) {
                 self.change(|r| r["pending"] = json!({"kind":"claim-reconcile","activityId":id,"taskId":task["taskId"],"startedAt":now_ms()})).await?;
-                return Err("领取返回后任务状态未更新，已暂停，请到官方页面核对".to_owned());
+                return Err(format!(
+                    "「{name}」的「{title}」领取后状态未更新，已暂停，请到官方页面核对"
+                ));
             }
             self.change(|r| r["pending"] = Value::Null).await?;
-            self.log(
-                format!(
-                    "已领取：{} / {}",
-                    task["activityName"].as_str().unwrap_or(id),
-                    task["title"].as_str().unwrap_or("")
-                ),
-                "info",
-            )
-            .await?;
+            self.log(format!("已领取：{name} / {title}"), "info")
+                .await?;
         }
         self.draw_tickets(id, activity).await
     }
@@ -2576,7 +2575,10 @@ mod tests {
         mock.data.lock().unwrap().refresh_after_claim_fails = true;
         let engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
         execute(&engine).await;
-        assert_eq!(engine.snapshot().await["run"]["pending"]["kind"], "claim");
+        let run = &engine.snapshot().await["run"];
+        assert_eq!(run["pending"]["kind"], "claim");
+        assert!(run["message"].as_str().unwrap().contains("测试任务"));
+        assert_eq!(mock.events().iter().filter(|e| *e == "claim").count(), 1);
         assert!(!mock.events().iter().any(|e| e == "draw"));
     }
 
