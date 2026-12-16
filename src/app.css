@@ -156,7 +156,7 @@ h1 { font-size: 24px; font-weight: 600; letter-spacing: -.6px; margin: 0 0 4px; 
 .list-filter button.active { color: var(--text); background: var(--panel); border-color: var(--line); box-shadow: var(--shadow); font-weight: 600; }
 .list-filter button span { font-size: 10px; color: var(--muted); }
 .list-heading { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px 12px; gap: 8px; color: var(--muted); font-size: 10px; }
-.select-all { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 11px; }
+.select-all, .click-tasks { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 11px; }
 .activity-list { overflow: auto; min-height: 0; flex: 1; padding: 0 6px 8px; }
 .activity-row { display: flex; align-items: flex-start; position: relative; border: 1px solid transparent; border-radius: 5px; margin-bottom: 3px; }
 .activity-row:hover { background: var(--hover); }
@@ -225,6 +225,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; background:
 .plan-summary dd { margin: 5px 0 0; font-size: 19px; font-weight: 500; color: var(--text); font-variant-numeric: proportional-nums; }
 .plan-summary small { font-size: 10px; color: var(--muted); font-weight: 400; }
 .estimate-note { font-size: 10px; color: var(--muted); margin-bottom: 12px; }
+.click-tasks { margin-bottom: 12px; }
 .start-button { min-height: 37px; }
 .run-panel > button + button { margin-top: 8px; }
 .stop-button { min-height: 31px; font-size: 12px; }

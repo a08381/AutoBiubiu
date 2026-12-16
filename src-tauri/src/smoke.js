@@ -107,6 +107,9 @@
     report.activityDetails = !!(await waitFor(() => document.querySelector('.activity-detail h3')?.textContent === names[2]));
     document.querySelectorAll('.row-check input')[1].click();
     document.querySelector('.activity-item')?.click();
+    const clickTasks = document.querySelector('.click-tasks input');
+    if (!clickTasks || clickTasks.checked) return send({ error: '点击任务选项缺失或默认开启' });
+    click('.click-tasks input');
 
     click('.nav-rail button[title="我的奖励"]');
     const rewardsPage = await waitFor(() => document.querySelector('#page-title')?.textContent === '我的奖励');
@@ -158,6 +161,7 @@
     }
     click('.nav-rail button[title="活动"]');
     await waitFor(() => document.querySelector('.workbench'));
+    if (!document.querySelector('.click-tasks input')?.checked) return send({ error: '切换页面后点击任务选项丢失' });
     click('.window-controls button[aria-label="最大化"]');
     const maximized = await waitFor(() => document.querySelector('.window-controls button[aria-label="还原窗口"]'));
     if (maximized) click('.window-controls button[aria-label="还原窗口"]');
@@ -166,6 +170,7 @@
     await new Promise((resolve) => setTimeout(resolve, 150));
     report.desktopLayout = document.documentElement.scrollWidth <= innerWidth
       && document.documentElement.scrollHeight <= innerHeight
+      && document.querySelector('.click-tasks').getBoundingClientRect().bottom <= document.querySelector('.start-button').getBoundingClientRect().top
       && ['.activity-browser', '.execution-pane', '.statusbar', '.account-area', '.membership-info'].every((selector) => {
         const bounds = document.querySelector(selector)?.getBoundingClientRect();
         return bounds && bounds.width > 0 && bounds.height > 0 && bounds.right <= innerWidth + 1 && bounds.bottom <= innerHeight + 1;

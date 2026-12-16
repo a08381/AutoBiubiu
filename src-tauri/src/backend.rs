@@ -1611,8 +1611,18 @@ fn start_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    async fn read_request_headers(socket: &mut TcpStream) {
+        let mut lines = BufReader::new(socket).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.is_empty() {
+                return;
+            }
+        }
+        panic!("连接关闭前未读到完整的 HTTP 请求头");
+    }
 
     #[test]
     fn status_accepts_snapshots_without_an_engine_result() {
@@ -2312,7 +2322,7 @@ mod tests {
         )
         .unwrap();
         backend
-            .save_catalog(&[], &[refreshed.clone()], &json!(456))
+            .save_catalog(&[], std::slice::from_ref(&refreshed), &json!(456))
             .await
             .unwrap();
         assert!(backend.mappings.get("a:new-mobile").is_none());
@@ -2439,15 +2449,13 @@ mod tests {
 
     #[tokio::test]
     async fn occupied_port_without_a_client_page_never_launches_an_executable() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = std::sync::Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn({
             let listener = listener.clone();
             async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = [0u8; 4096];
-                socket.read(&mut request).await.unwrap();
+                read_request_headers(&mut socket).await;
                 socket
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
@@ -2607,8 +2615,7 @@ mod tests {
         let redirect = destination.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = source.accept().await.unwrap();
-            let mut buffer = [0; 4096];
-            socket.read(&mut buffer).await.unwrap();
+            read_request_headers(&mut socket).await;
             socket.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://{redirect}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
         });
         let response = http_client(Duration::from_secs(2), false)

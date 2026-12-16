@@ -31,6 +31,7 @@
   let latestUpdate = $state<ReleaseUpdate | null>(null);
   let dismissedVersion = $state('');
   let selectedIds = $state<string[]>([]);
+  let autoClickTasks = $state(false);
   let mainError = $state('');
   let stateError = $state('');
   let busyAction = $state<DispatchRequest['action'] | null>(null);
@@ -53,7 +54,7 @@
   const pageDescriptions = {
     activities: '整理活动，剩下的交给 AutoBiubiu。',
     rewards: '每一次收获，都好好留在这里。',
-    logs: '查看本轮任务的执行过程与状态。',
+    logs: '查看最近的任务执行过程与状态。',
     trend: '按天或按周回看获得的会员时长与有效加速时长。',
     settings: '让这个小工具更合你的习惯。',
   };
@@ -598,8 +599,12 @@
               <h3 id="run-title">{runTitle}</h3><p class="run-detail">{runDetail}</p>
               <dl class="plan-summary" aria-label="所选任务估算"><div><dt>已选活动</dt><dd>{selectedIds.length}<small> 项</small></dd></div><div><dt>游戏任务组</dt><dd>{selectedGroups.length}<small> 组</small></dd></div><div><dt>预计用时</dt><dd>{estimatedMinutes}<small> 分钟</small></dd></div></dl>
               <p class="estimate-note">缓存估算，不含结算缓冲与网络等待</p>
+              <label class="click-tasks" title="仅处理所选活动中可获得抽奖次数的点击任务">
+                <input type="checkbox" checked={runBusy ? run?.autoClickTasks : autoClickTasks} disabled={editingLocked}
+                  onchange={(event) => { autoClickTasks = event.currentTarget.checked; }} />加速时自动完成点击任务并抽奖
+              </label>
               <button type="button" class="primary full start-button" disabled={editingLocked || !connected || Boolean(run?.pending) || Boolean(run?.ownedGameId) || !selectedIds.length}
-                onclick={() => mutate({ action: 'start', payload: { ids: [...selectedIds] } })}><Icon name="play" size={17} />{busyAction === 'start' ? '正在启动…' : '开始所选活动'}</button>
+                onclick={() => mutate({ action: 'start', payload: { ids: [...selectedIds], autoClickTasks } })}><Icon name="play" size={17} />{busyAction === 'start' ? '正在启动…' : '开始所选活动'}</button>
               {#if run?.ownedGameId && !runBusy}
                 <button type="button" class="secondary full" disabled={editingLocked}
                   onclick={() => mutate({ action: 'stop-owned', payload: {} })}>{busyAction === 'stop-owned' ? '正在停止…' : '停止遗留加速'}</button>
@@ -616,7 +621,7 @@
         </div>
       {:else if page === 'rewards' || page === 'logs'}
         <section class="records-page page-enter" aria-labelledby="page-title">
-          <div class="records-toolbar"><span>{page === 'logs' ? `本轮共 ${logs.length} 条记录` : `本轮共 ${rewards.length} 条奖励记录`}<span class="muted"> · 最新记录在前</span></span>
+          <div class="records-toolbar"><span>{page === 'logs' ? `最近 ${logs.length} 条记录` : `共 ${rewards.length} 条奖励记录`}<span class="muted"> · 最新记录在前</span></span>
             <button type="button" class="secondary" disabled={utilityBusy !== null} onclick={() => utility('directory')}><Icon name="folder" size={16} />打开记录目录</button></div>
           <!-- svelte-ignore a11y_no_noninteractive_tabindex (完整记录独立滚动，保留键盘访问) -->
           <div class="records-content" tabindex="0" role="region" aria-label={pageTitles[page]}><RecordList kind={page} {logs} {rewards} /></div>

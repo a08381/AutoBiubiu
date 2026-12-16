@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU16, Ordering},
         Arc, Mutex as StdMutex,
@@ -346,6 +346,7 @@ impl Engine {
                     r["day"] = json!(day_key(now_ms()));
                     r["message"] = json!("正在读取服务器状态");
                     r["selectedIds"] = json!(ids);
+                    r["autoClickTasks"] = json!(payload["autoClickTasks"] == true);
                     r["startedAt"] = json!(now_ms());
                     r["group"] = Value::Null;
                     r["elapsed"] = json!(0);
@@ -573,7 +574,9 @@ impl Engine {
         let groups = plan["groups"].as_array().ok_or("任务计划无效")?;
         if groups.is_empty()
             && !activities.iter().any(|a| {
-                ids.iter().any(|id| a["id"] == *id) && a["tickets"].as_f64().unwrap_or(0.0) > 0.0
+                ids.iter().any(|id| a["id"] == *id)
+                    && check_activity(a).is_ok()
+                    && a["tickets"].as_f64().unwrap_or(0.0) > 0.0
             })
         {
             return Err("所选活动没有可运行任务或可用抽奖次数".to_owned());
@@ -602,11 +605,31 @@ impl Engine {
                 pending.push(group);
             }
         }
+        let auto_click_tasks = self.run.lock().await["autoClickTasks"] == true;
+        let mut click_tasks = VecDeque::new();
         for id in ids {
             self.assert_running().await?;
-            self.draw_tickets(id, None).await?;
+            let activity = self.refresh(id).await?;
+            if check_activity(&activity).is_err() {
+                continue;
+            }
+            if auto_click_tasks {
+                let mut seen = HashSet::new();
+                for task in activity["tasks"].as_array().ok_or("活动任务列表无效")? {
+                    if task["clickReward"] == true
+                        && matches!(task["status"].as_i64(), Some(1 | 2))
+                        && seen.insert(&task["id"])
+                    {
+                        click_tasks.push_back(json!({
+                            "activityId":id, "activityName":activity["name"],
+                            "taskId":task["id"], "title":task["title"], "clickReward":true
+                        }));
+                    }
+                }
+            }
+            self.draw_tickets(id, activity).await?;
         }
-        let completed = self.execute_pending(&mut pending).await?;
+        let completed = self.execute_pending(&mut pending, click_tasks).await?;
         self.assert_running().await?;
         let membership_at_end = self.queue_membership().await?;
         let membership_seconds =
@@ -667,7 +690,11 @@ impl Engine {
         }
     }
 
-    async fn execute_pending(&self, pending: &mut Vec<Value>) -> Result<bool, String> {
+    async fn execute_pending(
+        &self,
+        pending: &mut Vec<Value>,
+        mut click_tasks: VecDeque<Value>,
+    ) -> Result<bool, String> {
         if pending.is_empty() {
             return Ok(true);
         }
@@ -760,7 +787,9 @@ impl Engine {
                     pending[index]["tasks"] = json!(tasks);
                     continue;
                 };
-                completed &= self.execute_group(group, tasks, kind).await?;
+                completed &= self
+                    .execute_group(group, tasks, kind, &mut click_tasks)
+                    .await?;
             }
             pending.remove(index);
             if matches!(access, QueueAccess::Free(_)) && !pending.is_empty() {
@@ -781,6 +810,17 @@ impl Engine {
                 "warn",
             )
             .await?;
+        }
+        if !click_tasks.is_empty() {
+            self.log(
+                format!(
+                    "本轮加速等待结束，尚有 {} 项点击任务未执行",
+                    click_tasks.len()
+                ),
+                "warn",
+            )
+            .await?;
+            return Ok(false);
         }
         Ok(completed)
     }
@@ -805,7 +845,7 @@ impl Engine {
                     )
                     .await?
                 }
-                Some(t) if t["status"] == 3 => self.draw_tickets(id, Some(activity)).await?,
+                Some(t) if t["status"] == 3 => self.draw_tickets(id, activity).await?,
                 Some(t) if t["status"] == 2 => self.collect(task).await?,
                 Some(t)
                     if t["status"] == 1 && (t["supported"] == true || task["manual"] == true) =>
@@ -829,6 +869,7 @@ impl Engine {
         group: &Value,
         pending: Vec<Value>,
         kind: &str,
+        click_tasks: &mut VecDeque<Value>,
     ) -> Result<bool, String> {
         self.assert_running().await?;
         let (id, _) = group_game(group)?;
@@ -841,7 +882,7 @@ impl Engine {
             r["ownedGameId"] = json!(id);
         })
         .await?;
-        let result = self.accelerate(group, pending, kind).await;
+        let result = self.accelerate(group, pending, kind, click_tasks).await;
         // 无论开始、领取还是计时失败，都仅清理本工具记录的游戏。
         self.stop_owned().await?;
         match result {
@@ -869,6 +910,7 @@ impl Engine {
         group: &Value,
         mut pending: Vec<Value>,
         kind: &str,
+        click_tasks: &mut VecDeque<Value>,
     ) -> Result<bool, String> {
         self.assert_running().await?;
         let (id, platform) = group_game(group)?;
@@ -907,7 +949,12 @@ impl Engine {
         let mut completed = true;
         while !pending.is_empty() {
             self.assert_running().await?;
-            tokio::select! { _ = tokio::time::sleep(self.tick) => {}, _ = self.wake.notified() => {} }
+            // 每完成一项点击任务就核对加速状态，避免整批抽奖阻塞计时。
+            if let Some(task) = click_tasks.pop_front() {
+                completed &= self.collect_during_acceleration(&task).await?;
+            } else {
+                tokio::select! { _ = tokio::time::sleep(self.tick) => {}, _ = self.wake.notified() => {} }
+            }
             self.assert_running().await?;
             let current = self.service.lock().await.status().await?;
             let next_wall = now_ms();
@@ -936,26 +983,28 @@ impl Engine {
                 {
                     continue;
                 }
-                if let Err(error) = self.collect(&pending[i]).await {
-                    if !self.run.lock().await["pending"].is_null()
-                        || self.assert_running().await.is_err()
-                    {
-                        return Err(error);
-                    }
-                    completed = false;
-                    self.log(
-                        format!(
-                            "任务领取失败：{}；{error}",
-                            pending[i]["title"].as_str().unwrap_or("")
-                        ),
-                        "warn",
-                    )
-                    .await?;
-                }
+                completed &= self.collect_during_acceleration(&pending[i]).await?;
                 pending.remove(i);
             }
         }
         Ok(completed)
+    }
+    async fn collect_during_acceleration(&self, task: &Value) -> Result<bool, String> {
+        let Err(error) = self.collect(task).await else {
+            return Ok(true);
+        };
+        if !self.run.lock().await["pending"].is_null() || self.assert_running().await.is_err() {
+            return Err(error);
+        }
+        self.log(
+            format!(
+                "任务领取失败：{}；{error}",
+                task["title"].as_str().unwrap_or("")
+            ),
+            "warn",
+        )
+        .await?;
+        Ok(false)
     }
     async fn mutation(&self, kind: &str, ids: Value) -> Result<Value, String> {
         self.assert_running().await?;
@@ -1024,6 +1073,9 @@ impl Engine {
         if let Some(reason) = crate::domain::mobile_task_reason(&current) {
             return Err(reason.to_owned());
         }
+        if current["clickReward"] != task["clickReward"] {
+            return Err("任务类型或抽奖奖励已变化，请重新扫描".to_owned());
+        }
         if current["status"] != 3 {
             // 与旧 runner 一致，计时达标后允许报告仍处于 status=1 的任务；
             // 部分活动只有 reportTaskFinish 后才更新状态，不能强制等待 status=2。
@@ -1051,14 +1103,10 @@ impl Engine {
             )
             .await?;
         }
-        self.draw_tickets(id, Some(activity)).await
+        self.draw_tickets(id, activity).await
     }
-    async fn draw_tickets(&self, id: &str, initial: Option<Value>) -> Result<(), String> {
+    async fn draw_tickets(&self, id: &str, mut activity: Value) -> Result<(), String> {
         self.assert_running().await?;
-        let mut activity = match initial {
-            Some(a) => a,
-            None => self.refresh(id).await?,
-        };
         let budget = tickets(&activity)?.min(50);
         for _ in 0..budget {
             self.assert_running().await?;
@@ -1901,6 +1949,62 @@ mod tests {
                 .rposition(|event| event == "membership")
                 .unwrap();
             assert!(lottery < membership);
+        }
+    }
+
+    #[tokio::test]
+    async fn click_rewards_are_opt_in_and_only_collected_while_accelerating() {
+        for (status, enabled) in [(1, false), (1, true), (2, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let mock = Mock::new(status, 0);
+            mock.data.lock().unwrap().activity = crate::domain::simplify_activity(
+                &json!({"activeLink":crate::domain::public_url("a")}),
+                &json!({"tasks":[
+                    {"taskId":1,"type":7,"status":status,"title":"加速《测试游戏》1秒"},
+                    {"taskId":"002","type":9,"status":1,"title":"点击浏览详情页","awardNum":1},
+                    {"taskId":3,"type":9,"status":3,"awardNum":1},
+                    {"taskId":4,"type":9,"status":1,"awardNum":0},
+                    {"taskId":5,"type":12,"status":1,"title":"点击查看活动"},
+                    {"taskId":6,"type":8,"status":1,"awardNum":1},
+                    {"type":9,"status":1,"awardNum":1}
+                ]}),
+                &json!({}),
+            )
+            .unwrap();
+            let mut engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+            let test_engine = Arc::get_mut(&mut engine).unwrap();
+            test_engine.tick = Duration::from_millis(50);
+            test_engine.buffer = 0.0;
+            engine
+                .dispatch("start", json!({"ids":["a"],"autoClickTasks":enabled}))
+                .await
+                .unwrap();
+            let worker = engine.worker.lock().await.take().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), worker)
+                .await
+                .unwrap()
+                .unwrap();
+            let run = &engine.snapshot().await["run"];
+            assert_eq!(run["status"], "completed", "{run}");
+            assert!(run["pending"].is_null());
+            let data = mock.data.lock().unwrap();
+            let events: Vec<_> = data
+                .events
+                .iter()
+                .map(String::as_str)
+                .filter(|event| matches!(*event, "start" | "claim" | "draw" | "stop"))
+                .collect();
+            if enabled && status == 1 {
+                assert_eq!(events, ["start", "claim", "draw", "claim", "draw", "stop"]);
+                assert_eq!(
+                    data.claims,
+                    [("a".into(), json!("002")), ("a".into(), json!(1))]
+                );
+                assert_eq!(run["results"].as_array().unwrap().len(), 2);
+                continue;
+            }
+            assert_eq!(data.claims, [("a".into(), json!(1))]);
+            assert_eq!(run["results"].as_array().unwrap().len(), 1);
         }
     }
 

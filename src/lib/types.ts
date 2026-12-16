@@ -16,6 +16,7 @@ export interface ActivityTask {
   title: string;
   description?: string;
   awardNum?: number;
+  clickReward?: boolean;
   finishCount?: number;
   supported?: boolean;
   reason?: string;
@@ -143,6 +144,7 @@ export interface RunState {
   day?: string;
   plan?: Plan;
   selectedIds?: string[];
+  autoClickTasks?: boolean;
   startedAt?: Timestamp;
 }
 
@@ -197,7 +199,7 @@ export type DispatchRequest =
   | { action: 'import'; payload: { url: string } }
   | { action: 'search'; payload: { keyword: string; platformId?: PlatformId } }
   | { action: 'mapping'; payload: { key: string; gameId: number; areaId: number | null; seconds: number } }
-  | { action: 'start'; payload: { ids: string[] } }
+  | { action: 'start'; payload: { ids: string[]; autoClickTasks: boolean } }
   | { action: 'open'; payload: { id: string } }
   | { action: 'reconcile'; payload: { confirmed: true } };
 

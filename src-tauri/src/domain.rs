@@ -227,6 +227,12 @@ pub(crate) fn mobile_task_reason(task: &Value) -> Option<&'static str> {
 }
 
 pub fn task_requirement(task: &Value) -> Value {
+    if number_is(task.get("type"), 9)
+        && !task["taskId"].is_null()
+        && task["awardNum"].as_u64().is_some_and(|count| count > 0)
+    {
+        return json!({"supported": false, "clickReward": true, "reason": "加速时可自动完成此点击任务并抽奖"});
+    }
     if !number_is(task.get("type"), 7) {
         return json!({"supported": false, "reason": "此任务需要分享、邀请、绑定账号或其他操作"});
     }
