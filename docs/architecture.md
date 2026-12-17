@@ -18,8 +18,10 @@ flowchart LR
 | 模块 | 职责 |
 | --- | --- |
 | [前端 IPC](../src/lib/ipc.ts) | 调用桌面命令，在普通浏览器中明确报错 |
+| [周年庆页面](../src/lib/Anniversary.svelte) | 展示掉宝和冬促进度，收集本轮选项并确认心声与专线申请 |
 | [桌面入口](../src-tauri/src/lib.rs) | 窗口、托盘、单实例、数据目录与命令注册 |
 | [任务引擎](../src-tauri/src/engine.rs) | 串行执行、计时、停止、领取、抽奖及待核对状态 |
+| [周年庆队列](../src-tauri/src/engine/anniversary.rs) | 检查活动时间与报名资格，执行免费任务，核对签到、加速和抽奖结果 |
 | [客户端后端](../src-tauri/src/backend.rs) | CDP 会话、客户端 IPC、活动 HTTPS 请求 |
 | [平台集成](../src-tauri/src/client_platform.rs) | 安装识别、Windows 原生进程启动与按需提权 |
 | [客户端设置](../src-tauri/src/client_settings.rs) | 安装路径与调试端口的校验和持久化 |
@@ -46,6 +48,19 @@ flowchart LR
 启动加载本机缓存，并异步检查一次应用更新，运行期间不定时检查，不连接 biubiu。Cookie 与 CSRF 令牌只驻留 Rust 内存，不进入快照或持久化数据。
 
 界面每 2 秒读取一次桌面快照；定时轮询与操作后的刷新共用同一个请求。搜索和筛选不会清空选择，“全选本列表”只影响当前可见活动。
+
+## 周年庆状态与操作
+
+周年庆沿用 `dispatch` 和 `get_state`。请求参数与快照类型定义在 [types.ts](../src/lib/types.ts)。
+
+| 操作或字段 | 行为 |
+| --- | --- |
+| `anniversary-refresh` | 读取客户端的掉宝任务、场次、冬促心愿和候选游戏，更新 `Snapshot.anniversary`。 |
+| `anniversary-start` | 接收本轮抽奖开关 `draw`，以及可选的心声 `voice` 和专线游戏编号 `championGameId`。引擎启动 `Queue::Anniversary`，重新核对账号进度。 |
+| `Snapshot.anniversary` | 当前连接的周年庆进度。每 2 秒轮询只读取本地快照，编辑中的选项由页面维护。 |
+| `run.anniversary` | 标识当前或最近一轮的队列类型，供界面区分周年庆状态和常规活动计划。 |
+
+两个队列共用操作锁、任务租约、加速计时、停止和时长结算。周年庆由 `execute_anniversary` 安排顺序，冬促加速复用 `execute_group`。提交操作通过 `mutation` 写入待核对标记，由 `submit_anniversary` 刷新并确认结果。用户手动核对后，前端通过 `reconcile` 解除标记并返回周年庆页面。详见[周年庆结果核对](activity.md#周年庆结果核对)。
 
 ## 应用更新检测
 
