@@ -114,6 +114,18 @@ impl Smoke {
             snapshot["membership"] = json!({
                 "expiresAt":1794499199000_i64,"kind":"full","checkedAt":crate::domain::now_ms()
             });
+            let now = crate::domain::now_ms();
+            snapshot["anniversary"] = json!({
+                "tasks":[
+                    {"taskCode":"winterSaleBuy","name":"完成一次冬促心愿抽奖","status":"DONE","contributionDays":1},
+                    {"taskCode":"anniversaryVoice","name":"种下一份周年心声","status":"TODO","contributionDays":3},
+                    {"taskCode":"championLine","name":"提交任意冠军专线抽签信息","status":"TODO","contributionDays":3}
+                ],
+                "rounds":[{"dropDate":now+86_400_000,"status":"WAIT"},{"dropDate":now+172_800_000,"status":"WAIT"}],
+                "shareCount":2,"pendingCount":0,"poolValue":123456,"countdownTargetTime":now+86_400_000,
+                "championGames":[{"gameId":42,"gameName":"测试游戏"}],"winterGame":null,
+                "winter":{"startTime":now-86_400_000,"endTime":now+172_800_000,"status":1,"lotteryTicket":1,"tasks":[]}
+            });
         }
         snapshot["run"]["logs"] = json!([
             {"time":"2026-11-10T02:09:58Z","level":"info","message":"界面测试数据已就绪，未连接客户端。"},
@@ -180,6 +192,7 @@ async fn inspect(app: &tauri::AppHandle, state: &Desktop, report: &Value) -> Res
         "activityFilter",
         "activitySelection",
         "activityDetails",
+        "anniversary",
         "windowControls",
         "desktopLayout",
         "membershipDisplay",

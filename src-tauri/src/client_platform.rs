@@ -126,8 +126,8 @@ mod windows {
     };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, GetLastError, ERROR_CANCELLED, ERROR_NO_MORE_ITEMS, HANDLE,
-            INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_NO_MORE_ITEMS,
+            HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
         System::{
@@ -348,23 +348,28 @@ mod windows {
         }
         Ok(elevation.TokenIsElevated != 0)
     }
-    fn image(handle: HANDLE) -> Result<PathBuf, String> {
+    fn matches_image(handle: HANDLE, executable: &Path) -> Result<bool, String> {
         let mut buffer = vec![0u16; 32768];
         let mut len = buffer.len() as u32;
         if unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) } == 0 {
-            return Err(last_error("读取客户端进程路径失败"));
-        }
-        Ok(PathBuf::from(String::from_utf16_lossy(
-            &buffer[..len as usize],
-        )))
-    }
-    fn same_image(a: &Path, b: &Path) -> bool {
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(a), Ok(b)) => {
-                a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            let error = std::io::Error::last_os_error();
+            let mut code = 0;
+            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                && unsafe { GetExitCodeProcess(handle, &mut code) } != 0
+                && code != STILL_ACTIVE as u32
+            {
+                return Ok(false);
             }
-            _ => false,
+            return Err(format!("读取客户端进程路径失败：{error}"));
         }
+        let image = PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]));
+        let (Ok(image), Ok(selected)) = (
+            std::fs::canonicalize(image),
+            std::fs::canonicalize(executable),
+        ) else {
+            return Ok(false);
+        };
+        Ok(image.to_string_lossy().to_lowercase() == selected.to_string_lossy().to_lowercase())
     }
     fn running(executable: &Path) -> Result<Vec<Handle>, String> {
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -389,7 +394,7 @@ mod windows {
                     }
                 } else {
                     let query = Handle(query);
-                    if same_image(&image(query.0)?, executable) {
+                    if matches_image(query.0, executable)? {
                         let process = unsafe {
                             OpenProcess(
                                 PROCESS_QUERY_LIMITED_INFORMATION
@@ -404,7 +409,7 @@ mod windows {
                         }
                         let process = Handle(process);
                         // 再次核对新句柄的路径，避免枚举后 PID 被复用。
-                        if same_image(&image(process.0)?, executable) {
+                        if matches_image(process.0, executable)? {
                             result.push(process);
                         }
                     }
@@ -413,6 +418,24 @@ mod windows {
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
         Ok(result)
+    }
+
+    fn terminate_client(process: HANDLE, timeout_ms: u32) -> Result<(), String> {
+        if unsafe { TerminateProcess(process, 0) } == 0 {
+            let error = std::io::Error::last_os_error();
+            // 主进程停止后，子进程可能在检查与终止之间自行退出，Windows 此时也会拒绝终止。
+            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                && unsafe { WaitForSingleObject(process, timeout_ms) } == WAIT_OBJECT_0
+            {
+                return Ok(());
+            }
+            return Err(format!("停止所选客户端失败：{error}"));
+        }
+        match unsafe { WaitForSingleObject(process, timeout_ms) } {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT => Err("等待客户端退出超时，请手动退出后重试".into()),
+            _ => Err(last_error("等待客户端退出失败")),
+        }
     }
 
     fn start_elevated(executable: &Path, port: u16) -> Result<(), String> {
@@ -434,14 +457,10 @@ mod windows {
                 return Err("已取消客户端重启".into());
             }
             for process in processes {
-                if unsafe { WaitForSingleObject(process.0, 0) } == WAIT_OBJECT_0 {
-                    continue;
-                }
-                if unsafe { TerminateProcess(process.0, 0) } == 0 {
-                    return Err(last_error("停止所选客户端失败"));
-                }
-                if unsafe { WaitForSingleObject(process.0, 5000) } != WAIT_OBJECT_0 {
-                    return Err("等待客户端退出超时，请手动退出后重试".into());
+                match unsafe { WaitForSingleObject(process.0, 0) } {
+                    WAIT_OBJECT_0 => continue,
+                    WAIT_TIMEOUT => terminate_client(process.0, 5000)?,
+                    _ => return Err(last_error("读取客户端进程状态失败")),
                 }
             }
             std::thread::sleep(Duration::from_millis(700));
@@ -450,6 +469,37 @@ mod windows {
             .spawn()
             .map_err(|e| format!("启动 biubiu 失败：{e}"))?;
         check_initial_exit(child)
+    }
+
+    #[test]
+    fn access_denied_requires_confirmed_exit() {
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "AUTOBIUBIU_TEST_WAIT_STDIN";
+        if std::env::var_os(CHILD).is_some() {
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "client_platform::windows::access_denied_requires_confirmed_exit",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // 同一只读句柄始终缺少终止权限，关闭标准输入后由测试子进程自行退出。
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, child.id()) };
+        assert!(!handle.is_null());
+        let process = Handle(handle);
+        let error = terminate_client(process.0, 0).unwrap_err();
+        assert!(error.contains("os error 5"));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(child.wait().unwrap().success());
+        terminate_client(process.0, 0).unwrap();
     }
 
     pub fn launch(executable: &Path, port: u16) -> Result<(), String> {

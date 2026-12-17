@@ -1,5 +1,5 @@
 use crate::{
-    backend::{ApiError, Backend},
+    backend::{AnniversaryProgress, ApiError, Backend},
     client_settings::{AppSettings, CloseBehavior},
     domain::{build_plan, day_key, now_ms, valid_interval},
     entitlement::FreeAccess,
@@ -13,7 +13,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU16, Ordering},
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -22,12 +22,35 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod anniversary;
+use anniversary::AnniversaryOptions;
+
+const STOPPED: &str = "用户停止运行";
+
+struct RunStart {
+    time: i64,
+    expires_at: Option<i64>,
+    result_count: usize,
+}
+
+enum Queue {
+    Activities(Vec<String>),
+    Anniversary(AnniversaryOptions),
+}
+
+enum Mutation {
+    Claim,
+    Draw,
+    Anniversary { command: &'static str, data: Value },
+}
+
 #[async_trait]
 pub(crate) trait Service: Send {
     fn snapshot(&self) -> Value;
     async fn action(&mut self, action: &str, payload: &Value) -> Result<Value, String>;
     async fn connect_session(&mut self, id: &str) -> Result<(), String>;
     async fn refresh(&mut self, id: &str) -> Result<Value, String>;
+    async fn refresh_anniversary(&mut self) -> Result<AnniversaryProgress, String>;
     async fn status(&mut self) -> Result<Value, String>;
     async fn refresh_membership(&mut self) -> Result<Value, String>;
     async fn free_catalog(&mut self) -> Result<HashSet<i64>, String>;
@@ -46,6 +69,7 @@ pub(crate) trait Service: Send {
     async fn stop_game(&mut self, id: i64) -> Result<(), String>;
     async fn claim(&mut self, id: &str, task: &Value) -> Result<Value, ApiError>;
     async fn draw(&mut self, id: &str) -> Result<Value, ApiError>;
+    async fn anniversary_ipc(&mut self, command: &str, data: Value) -> Result<Value, ApiError>;
     async fn prize(&mut self, id: &str, inventory: &Value) -> Result<Value, String>;
 }
 
@@ -53,11 +77,16 @@ pub(crate) trait Service: Send {
 impl Service for Backend {
     fn snapshot(&self) -> Value {
         json!({"connection":self.connection,"membership":self.membership,"activities":self.activities,"mappings":self.mappings,
-            "authenticated":self.authenticated,"updatedAt":self.updated_at,"clientSettings":self.client_settings})
+            "authenticated":self.authenticated,"updatedAt":self.updated_at,"clientSettings":self.client_settings,
+            "anniversary":self.anniversary})
     }
     async fn action(&mut self, action: &str, payload: &Value) -> Result<Value, String> {
         match action {
             "connect" => self.connect().await,
+            "anniversary-refresh" => {
+                self.refresh_anniversary().await?;
+                Ok(json!({"ok":true}))
+            }
             "membership" => self.refresh_membership().await,
             "client-settings" => self.save_client_settings(payload).await,
             "scan" => {
@@ -96,6 +125,9 @@ impl Service for Backend {
     async fn refresh(&mut self, id: &str) -> Result<Value, String> {
         Backend::refresh(self, id).await
     }
+    async fn refresh_anniversary(&mut self) -> Result<AnniversaryProgress, String> {
+        Backend::refresh_anniversary(self).await
+    }
     async fn status(&mut self) -> Result<Value, String> {
         Backend::status(self).await
     }
@@ -129,6 +161,9 @@ impl Service for Backend {
     }
     async fn draw(&mut self, id: &str) -> Result<Value, ApiError> {
         Backend::draw(self, id).await
+    }
+    async fn anniversary_ipc(&mut self, command: &str, data: Value) -> Result<Value, ApiError> {
+        Backend::anniversary_ipc(self, command, data).await
     }
     async fn prize(&mut self, id: &str, inventory: &Value) -> Result<Value, String> {
         Backend::prize(self, id, inventory).await
@@ -184,15 +219,17 @@ impl Engine {
     ) -> Result<Arc<Self>, String> {
         let saved = storage.read("run.json", json!({})).await?;
         let mut run = restore_run(saved)?;
-        if run["durationHistory"].as_array().is_some_and(Vec::is_empty) {
-            let history = import_legacy_membership_history(
+        if run["rewardHistoryReconciled"] != true {
+            let mut history = import_legacy_membership_history(
                 &storage.read_events().await?,
-                run["results"]
-                    .as_array()
-                    .expect("restore_run validates results"),
+                run["results"].as_array().unwrap(),
+                run["durationHistory"].as_array().unwrap(),
             )?;
+            run["rewardHistoryReconciled"] = json!(true);
             if !history.is_empty() {
-                run["durationHistory"] = json!(history);
+                let records = run["durationHistory"].as_array_mut().unwrap();
+                records.append(&mut history);
+                records.sort_by_key(|record| record["time"].as_i64().unwrap());
                 storage.write("run.json", &run).await?;
             }
         }
@@ -269,7 +306,7 @@ impl Engine {
     }
     async fn assert_running(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::SeqCst) {
-            return Err("用户停止运行".to_owned());
+            return Err(STOPPED.to_owned());
         }
         if self.run.lock().await["day"] != day_key(now_ms()) {
             return Err("已跨过活动每日重置时间，请刷新活动后重新开始".to_owned());
@@ -314,23 +351,27 @@ impl Engine {
         *self.operation.lock().unwrap() = Some(action.to_owned());
         let _operation = Operation(&self.operation);
         match action {
-            "start" => {
-                let ids: Vec<String> = serde_json::from_value(payload["ids"].clone())
-                    .map_err(|_| "活动编号格式无效".to_owned())?;
-                let cache = self.cached.lock().unwrap().clone();
-                let entries = cache["activities"].as_array().ok_or("活动缓存格式无效")?;
-                if ids.is_empty()
-                    || ids.len() > 500
-                    || ids.iter().any(|id| !entries.iter().any(|a| a["id"] == *id))
-                {
-                    return Err("请选择有效活动".to_owned());
-                }
-                let mut unique = ids.clone();
-                unique.sort();
-                unique.dedup();
-                if ids.len() != unique.len() {
-                    return Err("活动编号重复".to_owned());
-                }
+            "start" | "anniversary-start" => {
+                let anniversary = action == "anniversary-start";
+                let auto_click = !anniversary && payload["autoClickTasks"] == true;
+                let queue = if anniversary {
+                    Queue::Anniversary(AnniversaryOptions::parse(payload)?)
+                } else {
+                    let ids: Vec<String> = serde_json::from_value(payload["ids"].clone())
+                        .map_err(|_| "活动编号格式无效".to_owned())?;
+                    let cache = self.cached.lock().unwrap();
+                    let entries = cache["activities"].as_array().ok_or("活动缓存格式无效")?;
+                    if ids.is_empty()
+                        || ids.len() > 500
+                        || ids.iter().any(|id| !entries.iter().any(|a| a["id"] == *id))
+                    {
+                        return Err("请选择有效活动".to_owned());
+                    }
+                    if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+                        return Err("活动编号重复".to_owned());
+                    }
+                    Queue::Activities(ids)
+                };
                 let run = self.run.lock().await;
                 if !run["pending"].is_null() {
                     return Err("有操作结果待核对，请先核对记录".to_owned());
@@ -345,8 +386,14 @@ impl Engine {
                     r["status"] = json!("starting");
                     r["day"] = json!(day_key(now_ms()));
                     r["message"] = json!("正在读取服务器状态");
-                    r["selectedIds"] = json!(ids);
-                    r["autoClickTasks"] = json!(payload["autoClickTasks"] == true);
+                    r["selectedIds"] = match &queue {
+                        Queue::Activities(ids) => json!(ids),
+                        Queue::Anniversary(_) => json!([]),
+                    };
+                    r["anniversary"] = json!(anniversary);
+                    r["autoClickTasks"] = json!(auto_click);
+                    r["plan"] = Value::Null;
+                    r["membershipEarned"] = Value::Null;
                     r["startedAt"] = json!(now_ms());
                     r["group"] = Value::Null;
                     r["elapsed"] = json!(0);
@@ -356,9 +403,10 @@ impl Engine {
                 self.busy.store(true, Ordering::SeqCst);
                 let engine = Arc::clone(self);
                 *self.worker.lock().await = Some(tokio::spawn(async move {
-                    let completed = engine.run_worker(ids).await;
+                    let completed = engine.run_worker(queue).await;
                     drop(lease);
                     if completed
+                        && !anniversary
                         && !engine.cancelled.load(Ordering::SeqCst)
                         && !engine.closing.load(Ordering::SeqCst)
                         && engine
@@ -521,34 +569,57 @@ impl Engine {
         self.publish(service.as_ref());
         result
     }
-    async fn run_worker(&self, ids: Vec<String>) -> bool {
-        let result = self.prepare_execute(&ids).await;
-        let completed = matches!(result, Ok(true));
-        if let Err(error) = result {
-            let status = if self.cancelled.load(Ordering::SeqCst) {
-                "stopped"
-            } else {
-                "error"
-            };
-            let _ = self
-                .change(|r| {
-                    r["status"] = json!(status);
-                    r["message"] = json!(error);
-                })
-                .await;
-            if let Err(error) = self.log(error, "error").await {
-                self.run.lock().await["message"] = json!(format!("保存执行状态失败：{error}"));
+    async fn run_worker(&self, queue: Queue) -> bool {
+        let mut start = None;
+        let mut result = match queue {
+            Queue::Activities(ids) => self.prepare_execute(&ids, &mut start).await,
+            Queue::Anniversary(options) => self.execute_anniversary(options, &mut start).await,
+        };
+        if let Err(error) = self.stop_owned().await {
+            let cleanup = format!("停止或保存加速状态失败：{error}");
+            result = Err(match result {
+                Err(original) => format!("{original}。{cleanup}"),
+                Ok(_) => cleanup,
+            });
+        }
+        self.publish(self.service.lock().await.as_ref());
+        let failure = result.as_ref().err().cloned();
+        match self.finish_run(start, result).await {
+            Ok(completed) => completed,
+            Err(error) => {
+                let mut run = self.run.lock().await;
+                run["status"] = json!("error");
+                let storage = format!("保存执行状态失败：{error}");
+                run["message"] = json!(match failure {
+                    Some(original) => format!("{original}。{storage}"),
+                    None => storage,
+                });
+                false
             }
         }
-        if let Err(error) = self.stop_owned().await {
-            let mut run = self.run.lock().await;
-            run["status"] = json!("error");
-            run["message"] = json!(format!("停止或保存加速状态失败：{error}"));
-            return false;
-        }
-        completed
     }
-    async fn prepare_execute(&self, ids: &[String]) -> Result<bool, String> {
+
+    async fn begin_run(&self, plan: Value, message: &str) -> Result<RunStart, String> {
+        self.assert_running().await?;
+        self.change(|r| {
+            r["status"] = json!("running");
+            r["plan"] = plan;
+            r["message"] = json!(message);
+        })
+        .await?;
+        let run = self.run.lock().await;
+        Ok(RunStart {
+            time: run["startedAt"].as_i64().unwrap_or_else(now_ms),
+            expires_at: self.cached.lock().unwrap()["membership"]["expiresAt"].as_i64(),
+            result_count: run["results"].as_array().unwrap().len(),
+        })
+    }
+
+    async fn prepare_execute(
+        &self,
+        ids: &[String],
+        start: &mut Option<RunStart>,
+    ) -> Result<(bool, String), String> {
         self.assert_running().await?;
         {
             let mut service = self.service.lock().await;
@@ -581,20 +652,9 @@ impl Engine {
         {
             return Err("所选活动没有可运行任务或可用抽奖次数".to_owned());
         }
-        self.assert_running().await?;
-        self.change(|r| {
-            r["status"] = json!("running");
-            r["plan"] = plan.clone();
-            r["message"] = json!("正在执行");
-        })
-        .await?;
+        *start = Some(self.begin_run(plan.clone(), "正在执行").await?);
         self.log(format!("开始执行 {} 组游戏任务", groups.len()), "info")
             .await?;
-        let started_at = self.run.lock().await["startedAt"]
-            .as_i64()
-            .unwrap_or_else(now_ms);
-        let membership_at_start =
-            self.service.lock().await.snapshot()["membership"]["expiresAt"].as_i64();
         // 已经可以领取的任务和现有抽奖次数不需要加速，也可能发放会员时长。
         let mut pending = Vec::new();
         for group in groups {
@@ -630,12 +690,6 @@ impl Engine {
             self.draw_tickets(id, activity).await?;
         }
         let completed = self.execute_pending(&mut pending, click_tasks).await?;
-        self.assert_running().await?;
-        let membership_at_end = self.queue_membership().await?;
-        let membership_seconds =
-            membership_earned_seconds(started_at, membership_at_start, membership_at_end);
-        let membership_message =
-            membership_completion_message(started_at, membership_at_start, membership_at_end);
         let message = if pending.is_empty() {
             "本轮执行结束，请查看任务与奖品记录".to_owned()
         } else {
@@ -644,41 +698,114 @@ impl Engine {
                 pending.len()
             )
         };
-        let acceleration_seconds = self.run.lock().await["acceleratedSecondsTotal"]
-            .as_f64()
-            .unwrap_or(0.0);
+        Ok((completed && pending.is_empty(), message))
+    }
+
+    async fn finish_run(
+        &self,
+        start: Option<RunStart>,
+        mut result: Result<(bool, String), String>,
+    ) -> Result<bool, String> {
+        let (acceleration, result_count) = {
+            let run = self.run.lock().await;
+            (
+                run["acceleratedSecondsTotal"].as_f64().unwrap(),
+                run["results"].as_array().unwrap().len(),
+            )
+        };
+        // 停止后只核对会员到期时间；保留 pending，禁止重发领取或抽奖。
+        let start =
+            start.filter(|s| result.is_ok() || acceleration > 0.0 || result_count > s.result_count);
+        let end = if start.is_some() {
+            self.read_queue_membership().await?
+        } else {
+            None
+        };
+        if result.is_ok() {
+            result = self.assert_running().await.and(result);
+        }
+        let (status, level, complete, mut message) = match result {
+            Ok((complete, message)) => (
+                "completed",
+                if complete { "info" } else { "warn" },
+                complete,
+                message,
+            ),
+            Err(error) if error == STOPPED && self.cancelled.load(Ordering::SeqCst) => {
+                ("stopped", "info", false, error)
+            }
+            Err(error) => ("error", "error", false, error),
+        };
+        let mut membership_message = None;
         self.change(|r| {
-            r["status"] = json!("completed");
+            r["status"] = json!(status);
             r["group"] = Value::Null;
+            if let Some(s) = start {
+                let results = &r["results"].as_array().unwrap()[s.result_count..];
+                let (seconds, summary) = if end.is_some() {
+                    let seconds = membership_earned_seconds(s.time, s.expires_at, end);
+                    let text = if status == "completed" {
+                        membership_completion_message(seconds)
+                    } else {
+                        format!("会员增加 {} 小时", seconds / 3600)
+                    };
+                    (seconds, text)
+                } else {
+                    let seconds = confirmed_prize_seconds(results);
+                    let text = if seconds > 0 {
+                        format!("按本轮已发放奖品记录会员 {} 分钟", seconds / 60)
+                    } else {
+                        "会员增量暂未确认".to_owned()
+                    };
+                    (seconds, text)
+                };
+                if status == "completed" {
+                    membership_message = Some(summary);
+                } else {
+                    message = format!(
+                        "{message}。本轮已核验加速 {} 秒，{summary}",
+                        acceleration as u64
+                    );
+                }
+                let now = now_ms();
+                let time = if day_key(now) == day_key(s.time) {
+                    now
+                } else {
+                    s.time
+                };
+                r["durationHistory"].as_array_mut().unwrap().push(json!({
+                    "time": time,
+                    "membershipSeconds": seconds,
+                    "accelerationSeconds": acceleration,
+                }));
+            }
             r["message"] = json!(message);
             r["membershipEarned"] = json!(membership_message);
-            r["durationHistory"]
-                .as_array_mut()
-                .expect("restore_run initializes duration history")
-                .push(json!({
-                    "time": now_ms(),
-                    "membershipSeconds": membership_seconds,
-                    "accelerationSeconds": acceleration_seconds,
-                }));
         })
         .await?;
-        self.log(membership_message, "info").await?;
-        self.log(message, if pending.is_empty() { "info" } else { "warn" })
-            .await?;
-        Ok(completed && pending.is_empty())
+        if let Some(summary) = membership_message {
+            self.log(summary, "info").await?;
+        }
+        self.log(message, level).await?;
+        Ok(complete)
     }
 
     async fn queue_membership(&self) -> Result<Option<i64>, String> {
         self.assert_running().await?;
+        let membership = self.read_queue_membership().await?;
+        self.assert_running().await?;
+        Ok(membership.filter(|end| *end > now_ms()))
+    }
+
+    async fn read_queue_membership(&self) -> Result<Option<i64>, String> {
         let result = {
             let mut service = self.service.lock().await;
             let result = service.refresh_membership().await;
             self.publish(service.as_ref());
             result
         };
-        self.assert_running().await?;
         match result {
-            Ok(snapshot) => Ok(snapshot["expiresAt"].as_i64().filter(|end| *end > now_ms())),
+            Ok(snapshot) => Ok(snapshot["expiresAt"].as_i64()),
             Err(error) => {
                 self.log(
                     format!("会员状态刷新失败，未确认有效会员时长：{error}"),
@@ -983,7 +1110,9 @@ impl Engine {
                 {
                     continue;
                 }
-                completed &= self.collect_during_acceleration(&pending[i]).await?;
+                if group["anniversary"] != true {
+                    completed &= self.collect_during_acceleration(&pending[i]).await?;
+                }
                 pending.remove(i);
             }
         }
@@ -1006,8 +1135,13 @@ impl Engine {
         .await?;
         Ok(false)
     }
-    async fn mutation(&self, kind: &str, ids: Value) -> Result<Value, String> {
+    async fn mutation(&self, operation: Mutation, ids: Value) -> Result<Value, String> {
         self.assert_running().await?;
+        let kind = match operation {
+            Mutation::Claim => "claim",
+            Mutation::Draw => "draw",
+            Mutation::Anniversary { .. } => "anniversary",
+        };
         let mut marker = ids.clone();
         marker["kind"] = json!(kind);
         marker["startedAt"] = json!(now_ms());
@@ -1016,16 +1150,17 @@ impl Engine {
             if !run["pending"].is_null() {
                 return Err("存在结果待核对的操作，请先核对记录".to_owned());
             }
-            run["pending"] = marker.clone();
+            run["pending"] = marker;
             self.storage.write("run.json", &run).await?;
         }
         let id = text(&ids, "activityId")?;
         let mut service = self.service.lock().await;
-        let result = if kind == "claim" {
-            service.claim(id, &ids["taskId"]).await
-        } else {
-            service.draw(id).await
+        let result = match operation {
+            Mutation::Claim => service.claim(id, &ids["taskId"]).await,
+            Mutation::Draw => service.draw(id).await,
+            Mutation::Anniversary { command, data } => service.anniversary_ipc(command, data).await,
         };
+        self.publish(service.as_ref());
         drop(service);
         let mut run = self.run.lock().await;
         match result {
@@ -1082,8 +1217,11 @@ impl Engine {
             if current["status"] != 1 && current["status"] != 2 {
                 return Err("任务状态已变化，请重新扫描".to_owned());
             }
-            self.mutation("claim", json!({"activityId":id,"taskId":task["taskId"]}))
-                .await?;
+            self.mutation(
+                Mutation::Claim,
+                json!({"activityId":id,"taskId":task["taskId"]}),
+            )
+            .await?;
             let name = task["activityName"].as_str().unwrap_or(id);
             let title = current["title"].as_str().unwrap_or("");
             activity = self.refresh(id).await.map_err(|error| {
@@ -1116,7 +1254,7 @@ impl Engine {
             }
             let draw = self
                 .mutation(
-                    "draw",
+                    Mutation::Draw,
                     json!({"activityId":id,"activityName":activity["name"],"beforeTickets":before}),
                 )
                 .await?;
@@ -1262,13 +1400,8 @@ fn prize_name(value: &Value) -> &str {
         .find_map(|key| value[key].as_str().filter(|s| !s.is_empty()))
         .unwrap_or("")
 }
-fn membership_completion_message(
-    started_at: i64,
-    membership_at_start: Option<i64>,
-    membership_at_end: Option<i64>,
-) -> String {
-    let hours =
-        membership_earned_seconds(started_at, membership_at_start, membership_at_end) / 3600;
+fn membership_completion_message(seconds: i64) -> String {
+    let hours = seconds / 3600;
     if hours < 24 {
         return format!("活动完成！你本次运行共获得 {hours} 小时会员时长");
     }
@@ -1293,19 +1426,102 @@ fn membership_earned_seconds(
     hours * 3600
 }
 
-fn import_legacy_membership_history(events: &str, results: &[Value]) -> Result<Vec<Value>, String> {
+fn membership_prize_seconds(result: &Value) -> Option<i64> {
+    static DURATION: OnceLock<Regex> = OnceLock::new();
+    let duration = DURATION.get_or_init(|| {
+        Regex::new(r"(\d+)\s*(天|日|小时|时|分钟|分)").expect("会员奖品时长正则无效")
+    });
+    let name = result["prizeName"]
+        .as_str()
+        .filter(|name| name.contains("会员"))?;
+    let seconds = duration
+        .captures_iter(name)
+        .try_fold(0_i64, |total, capture| {
+            let value = capture[1].parse::<i64>().ok()?;
+            let multiplier = match &capture[2] {
+                "天" | "日" => 86_400,
+                "小时" | "时" => 3_600,
+                "分钟" | "分" => 60,
+                _ => return None,
+            };
+            total.checked_add(value.checked_mul(multiplier)?)
+        })?;
+    (seconds > 0).then_some(seconds)
+}
+
+fn granted_id(result: &Value) -> Option<String> {
+    let id = &result["inventoryDetailId"];
+    (result["detail"]["grantStatus"] == 1
+        && (id.is_number() || id.as_str().is_some_and(|s| !s.is_empty())))
+    .then(|| crate::domain::value_id(id))
+}
+
+fn confirmed_prize_seconds(results: &[Value]) -> i64 {
+    let mut ids = HashSet::new();
+    results
+        .iter()
+        .filter(|result| {
+            if result["activityId"] == "anniversary" {
+                return true;
+            }
+            granted_id(result).is_some_and(|id| ids.insert(id))
+        })
+        .filter_map(membership_prize_seconds)
+        .fold(0, i64::saturating_add)
+}
+
+fn import_legacy_membership_history(
+    events: &[u8],
+    results: &[Value],
+    existing: &[Value],
+) -> Result<Vec<Value>, String> {
     let prefix = "活动完成！你本次运行共获得 ";
     let suffix = " 小时会员时长";
     let mut history = Vec::new();
-    for (index, line) in events.lines().enumerate() {
-        if line.is_empty() {
+    let mut started = None;
+    let mut gaps = Vec::new();
+    for (index, line) in events.split(|&byte| byte == b'\n').enumerate() {
+        if line.is_empty() || line == b"\r" {
             continue;
         }
-        let event: Value = serde_json::from_str(line)
-            .map_err(|e| format!("读取旧时长日志第 {} 行失败：{e}", index + 1))?;
+        let event: Value = match serde_json::from_slice(line) {
+            Ok(event) => event,
+            Err(error) if existing.is_empty() => {
+                return Err(format!("读取旧时长日志第 {} 行失败：{error}", index + 1))
+            }
+            Err(_) => {
+                started = None;
+                continue;
+            }
+        };
         let Some(message) = event["message"].as_str() else {
             continue;
         };
+        let Some(time) = event["time"]
+            .as_i64()
+            .filter(|time| (0..=253_402_271_999_999).contains(time))
+        else {
+            continue;
+        };
+        // 旧版正常结束也可能没有时长摘要。只补有明确起止且没有结算记录的轮次。
+        if message.starts_with("开始执行 ") && message.ends_with(" 组游戏任务") {
+            started = Some(time);
+        } else if message.starts_with(prefix) || message.starts_with("开始连接") {
+            started = None;
+        } else if event["level"] == "error" || message.starts_with("本轮执行结束") {
+            if let Some(start) = started.take() {
+                let span = start..=time;
+                if !existing
+                    .iter()
+                    .any(|record| span.contains(&record["time"].as_i64().unwrap()))
+                {
+                    gaps.push(span);
+                }
+            }
+        }
+        if !existing.is_empty() {
+            continue;
+        }
         let Some(duration) = message
             .strip_prefix(prefix)
             .and_then(|text| text.strip_suffix(suffix))
@@ -1323,49 +1539,45 @@ fn import_legacy_membership_history(events: &str, results: &[Value]) -> Result<V
         else {
             continue;
         };
-        let Some(time) = event["time"]
-            .as_i64()
-            .filter(|time| (0..=253_402_271_999_999).contains(time))
-        else {
-            continue;
-        };
         history.push(json!({
             "time": time,
             "membershipSeconds": seconds,
             "accelerationSeconds": null,
         }));
     }
-    if history.is_empty() {
-        let duration = Regex::new(r"(\d+)\s*(天|日|小时|时|分钟|分)")
-            .map_err(|e| format!("会员奖品时长格式无效：{e}"))?;
+    let legacy_prizes = history.is_empty() && existing.is_empty();
+    if legacy_prizes || !gaps.is_empty() {
+        let missing = |time| gaps.iter().any(|span| span.contains(&time));
+        let mut seen: HashSet<_> = results
+            .iter()
+            .filter(|result| {
+                !legacy_prizes && result["time"].as_i64().is_some_and(|time| !missing(time))
+            })
+            .filter_map(granted_id)
+            .collect();
         for result in results {
-            let Some(name) = result["prizeName"]
-                .as_str()
-                .filter(|name| name.contains("会员"))
-            else {
-                continue;
-            };
-            let seconds = duration
-                .captures_iter(name)
-                .try_fold(0_i64, |total, capture| {
-                    let value = capture[1].parse::<i64>().ok()?;
-                    let multiplier = match &capture[2] {
-                        "天" | "日" => 86_400,
-                        "小时" | "时" => 3_600,
-                        "分钟" | "分" => 60,
-                        _ => return None,
-                    };
-                    total.checked_add(value.checked_mul(multiplier)?)
-                });
-            let Some(seconds) = seconds.filter(|seconds| *seconds > 0) else {
-                continue;
-            };
             let Some(time) = result["time"]
                 .as_i64()
                 .filter(|time| (0..=253_402_271_999_999).contains(time))
             else {
                 continue;
             };
+            let Some(seconds) = membership_prize_seconds(result) else {
+                continue;
+            };
+            if legacy_prizes {
+                let grant = &result["detail"]["grantStatus"];
+                if !grant.is_null() && *grant != 1 {
+                    continue;
+                }
+                if let Some(id) = result.get("inventoryDetailId").filter(|v| !v.is_null()) {
+                    if !seen.insert(crate::domain::value_id(id)) {
+                        continue;
+                    }
+                }
+            } else if !missing(time) || !granted_id(result).is_some_and(|id| seen.insert(id)) {
+                continue;
+            }
             history.push(json!({
                 "time": time,
                 "membershipSeconds": seconds,
@@ -1373,7 +1585,6 @@ fn import_legacy_membership_history(events: &str, results: &[Value]) -> Result<V
             }));
         }
     }
-    history.sort_by_key(|record| record["time"].as_i64().unwrap());
     Ok(history)
 }
 
@@ -1424,11 +1635,11 @@ mod tests {
     fn completion_message_reports_only_confirmed_membership_extension() {
         let started_at = 1_000_000;
         assert_eq!(
-            membership_completion_message(
+            membership_completion_message(membership_earned_seconds(
                 started_at,
                 Some(started_at + 10 * 86_400_000),
                 Some(started_at + 12 * 86_400_000 + 3_600_000),
-            ),
+            )),
             "活动完成！你本次运行共获得 2 天 1 小时会员时长"
         );
         assert_eq!(
@@ -1440,15 +1651,27 @@ mod tests {
             49 * 3600
         );
         assert_eq!(
-            membership_completion_message(started_at, None, Some(started_at + 3_600_000 - 1)),
+            membership_completion_message(membership_earned_seconds(
+                started_at,
+                None,
+                Some(started_at + 3_600_000 - 1)
+            )),
             "活动完成！你本次运行共获得 0 小时会员时长"
         );
         assert_eq!(
-            membership_completion_message(started_at, None, Some(started_at + 23 * 3_600_000)),
+            membership_completion_message(membership_earned_seconds(
+                started_at,
+                None,
+                Some(started_at + 23 * 3_600_000)
+            )),
             "活动完成！你本次运行共获得 23 小时会员时长"
         );
         assert_eq!(
-            membership_completion_message(started_at, Some(started_at), None),
+            membership_completion_message(membership_earned_seconds(
+                started_at,
+                Some(started_at),
+                None
+            )),
             "活动完成！你本次运行共获得 0 小时会员时长"
         );
     }
@@ -1464,8 +1687,9 @@ mod tests {
         assert_eq!(
             Value::Array(
                 import_legacy_membership_history(
-                    &events,
+                    events.as_bytes(),
                     &[json!({"time":1_767_000_000_300_i64,"prizeName":"全平台会员99小时"})],
+                    &[],
                 )
                 .unwrap()
             ),
@@ -1483,14 +1707,84 @@ mod tests {
             json!({"time":1_767_000_000_100_i64,"prizeName":"3小时全平台会员"}),
             json!({"time":1_767_000_000_200_i64,"prizeName":"游戏道具1小时"}),
             json!({"time":1_767_000_000_300_i64,"prizeName":"会员权益"}),
+            json!({"time":1_767_000_000_400_i64,"prizeName":"全平台会员3小时","detail":{"grantStatus":0}}),
         ];
         assert_eq!(
-            Value::Array(import_legacy_membership_history("", &results).unwrap()),
+            Value::Array(import_legacy_membership_history(b"", &results, &[]).unwrap()),
             json!([
                 {"time":1_767_000_000_000_i64,"membershipSeconds":10_800,"accelerationSeconds":null},
                 {"time":1_767_000_000_100_i64,"membershipSeconds":10_800,"accelerationSeconds":null}
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn backfills_only_granted_rewards_for_unrecorded_rounds_once() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        let reward = |time: i64, id: i64, status: i64| {
+            json!({"time":time,"inventoryDetailId":id,
+            "prizeName":"全平台会员3小时","detail":{"grantStatus":status}})
+        };
+        let history = json!([{"time":5,"membershipSeconds":10800,"accelerationSeconds":null},
+            {"time":35,"membershipSeconds":7200,"accelerationSeconds":60.5}]);
+        let pending = json!({"kind":"draw-reconcile","activityId":"a"});
+        let results = json!([
+            reward(5, 1, 1),
+            reward(8, 7, 1),
+            reward(11, 5, 1),
+            reward(12, 1, 1),
+            reward(13, 2, 1),
+            reward(14, 2, 1),
+            reward(15, 3, 0),
+            reward(24, 4, 1),
+            reward(33, 5, 1),
+            reward(42, 6, 1)
+        ]);
+        storage
+            .write(
+                "run.json",
+                &json!({"durationHistory":history,"pending":pending,"results":results}),
+            )
+            .await
+            .unwrap();
+        for (time, level, message) in [
+            (1, "info", "开始执行 1 组游戏任务"),
+            (6, "error", STOPPED),
+            (7, "info", "开始执行 1 组游戏任务"),
+            (9, "info", "本轮执行结束，请查看任务与奖品记录"),
+            (10, "info", "开始执行 2 组游戏任务"),
+            (16, "info", "应用更新（当前版本）：没有更新的正式版本"),
+            (17, "error", STOPPED),
+            (20, "info", "开始执行 3 组游戏任务"),
+            (26, "error", "活动详情缺少 activeInfo"),
+            (30, "info", "开始执行 1 组游戏任务"),
+            (36, "info", "活动完成！你本次运行共获得 2 小时会员时长"),
+            (40, "info", "开始执行 1 组游戏任务"),
+        ] {
+            storage
+                .log(&json!({"time":time,"level":level,"message":message}))
+                .await
+                .unwrap();
+        }
+        let log_path = storage.dir().join("events.jsonl");
+        let mut events = std::fs::read(&log_path).unwrap();
+        events.extend_from_slice(b"{\"message\":\"\xe4");
+        std::fs::write(&log_path, &events).unwrap();
+        for _ in 0..2 {
+            let engine = fixture(&Mock::new(3, 0), storage.clone()).await;
+            let run = &engine.snapshot().await["run"];
+            assert_eq!(run["pending"], pending);
+            assert_eq!(run["results"], results);
+            assert_eq!(
+                run["durationHistory"],
+                json!([history[0],
+                {"time":8,"membershipSeconds":10800,"accelerationSeconds":null},
+                {"time":13,"membershipSeconds":10800,"accelerationSeconds":null},
+                {"time":24,"membershipSeconds":10800,"accelerationSeconds":null},history[1]])
+            );
+        }
+        assert_eq!(std::fs::read(log_path).unwrap(), events);
     }
 
     #[test]
@@ -1582,6 +1876,7 @@ mod tests {
 
     struct Fixture {
         activity: Value,
+        anniversary_pages: VecDeque<Value>,
         mappings: Value,
         membership: Value,
         renew_on_draw: Option<i64>,
@@ -1615,6 +1910,7 @@ mod tests {
         fn new(status: i64, tickets: u64) -> Arc<Self> {
             Arc::new(Self {
                 data: StdMutex::new(Fixture {
+                    anniversary_pages: VecDeque::new(),
                     activity: json!({"id":"a","name":"测试活动","tickets":tickets,"tasks":[
                         {"id":1,"type":7,"status":status,"title":"测试任务","supported":true,"seconds":1,"finishCount":0}
                     ]}),
@@ -1690,6 +1986,33 @@ mod tests {
                 return Err("模拟领取后刷新失败".to_owned());
             }
             Ok(data.activity.clone())
+        }
+        async fn refresh_anniversary(&mut self) -> Result<AnniversaryProgress, String> {
+            let mut data = self.0.data.lock().unwrap();
+            let page = data
+                .anniversary_pages
+                .pop_front()
+                .ok_or("模拟周年庆刷新失败")?;
+            Ok(serde_json::from_value(page).unwrap())
+        }
+        async fn anniversary_ipc(&mut self, command: &str, data: Value) -> Result<Value, ApiError> {
+            let mut fixture = self.0.data.lock().unwrap();
+            let api = data["api"].as_str().unwrap_or(command);
+            fixture.events.push(api.to_owned());
+            if api == "anniversaryV2.winterSale.task.claim" {
+                assert_eq!(data["data"]["taskId"], "007");
+            }
+            if let Some(error) = &fixture.claim_error {
+                return Err(error.clone());
+            }
+            Ok(match api {
+                "nameplate_status" => json!({"name":"纪念奖章"}),
+                "yearReview.open" => {
+                    json!({"userNameplateDTO":{"name":"专属铭牌样本"},"content":"私人回忆"})
+                }
+                "voice.submit" => json!({"name":"全平台会员6小时","content":"私人心声"}),
+                _ => json!({"rightsName":"冬促测试奖品"}),
+            })
         }
         async fn status(&mut self) -> Result<Value, String> {
             let data = self.0.data.lock().unwrap();
@@ -1864,10 +2187,188 @@ mod tests {
     async fn execute(engine: &Engine) -> bool {
         tokio::time::timeout(
             Duration::from_secs(3),
-            engine.run_worker(vec!["a".to_owned()]),
+            engine.run_worker(Queue::Activities(vec!["a".to_owned()])),
         )
         .await
         .unwrap()
+    }
+
+    fn anniversary_page() -> Value {
+        json!({
+            "tasks":[
+                {"taskCode":"winterFreeGame","name":"加速任一冬促限免游戏满 1 秒","contributionDays":1,"status":"TODO"},
+                {"taskCode":"winterSaleBuy","name":"冬促抽奖","contributionDays":1,"status":"TODO"},
+                {"taskCode":"growthStory","name":"查看勋章","contributionDays":2,"status":"DONE"},
+                {"taskCode":"anniversaryVoice","name":"周年心声","contributionDays":3,"status":"TODO"},
+                {"taskCode":"championLine","name":"专线抽签","contributionDays":3,"status":"TODO"},
+                {"taskCode":"anniversaryPay","name":"购买商品","contributionDays":5,"status":"TODO"}
+            ],
+            "rounds":[],"shareCount":3,"pendingCount":0,"poolValue":10,"championGames":[],
+            "winterGame":{"gameId":42,"gameName":"限免测试游戏"},
+            "winter":{"lotteryTicket":1,"status":1,"startTime":1,"endTime":now_ms()+60_000,
+                "tasks":[{"taskId":"007","type":14,"status":1,"title":"每日加速","subTitle":""}]}
+        })
+    }
+
+    #[tokio::test]
+    async fn anniversary_uses_real_timer_claims_once_and_skips_completed_or_unselected_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let mock = Mock::new(3, 0);
+        let mut page = anniversary_page();
+        {
+            let mut fixture = mock.data.lock().unwrap();
+            let pages = &mut fixture.anniversary_pages;
+            pages.push_back(page.clone());
+            page["tasks"][0]["status"] = json!("DONE");
+            pages.push_back(page.clone());
+            page["winter"]["tasks"][0]["status"] = json!(3);
+            page["winter"]["lotteryTicket"] = json!(2);
+            pages.push_back(page.clone());
+            page["tasks"][1]["status"] = json!("DONE");
+            page["winter"]["lotteryTicket"] = json!(1);
+            pages.extend([page.clone(), page]);
+        }
+        let mut engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+        let settings = Arc::get_mut(&mut engine).unwrap();
+        settings.buffer = 0.0;
+        settings.tick = Duration::from_millis(50);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        settings
+            .port
+            .store(port.local_addr().unwrap().port(), Ordering::SeqCst);
+        for _ in 0..2 {
+            engine
+                .dispatch("anniversary-start", json!({"draw":true}))
+                .await
+                .unwrap();
+            engine.worker.lock().await.take().unwrap().await.unwrap();
+            let run = &engine.snapshot().await["run"];
+            assert_eq!(run["status"], "completed", "{run}");
+            assert!(run["pending"].is_null() && run["ownedGameId"].is_null());
+            assert_eq!(run["results"].as_array().unwrap().len(), 1);
+            assert_eq!(run["results"][0]["prizeName"], "冬促测试奖品");
+            assert!(
+                run["durationHistory"][0]["accelerationSeconds"]
+                    .as_f64()
+                    .unwrap()
+                    >= 1.0
+            );
+        }
+        assert_eq!(
+            mock.events(),
+            [
+                "start",
+                "stop",
+                "anniversaryV2.winterSale.task.claim",
+                "anniversaryV2.winterSale.draw",
+                "membership",
+                "membership"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn anniversary_can_sign_in_and_draw_when_no_winter_game_is_available() {
+        let root = tempfile::tempdir().unwrap();
+        let mock = Mock::new(3, 0);
+        let mut page = anniversary_page();
+        page["winterGame"] = Value::Null;
+        page["winter"]["tasks"][0]["type"] = json!(12);
+        page["winter"]["lotteryTicket"] = json!(0);
+        {
+            let mut data = mock.data.lock().unwrap();
+            data.anniversary_pages.push_back(page.clone());
+            page["winter"]["tasks"][0]["status"] = json!(3);
+            page["winter"]["lotteryTicket"] = json!(1);
+            data.anniversary_pages.push_back(page.clone());
+            page["tasks"][1]["status"] = json!("DONE");
+            page["winter"]["lotteryTicket"] = json!(0);
+            data.anniversary_pages.push_back(page);
+        }
+        let engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+        let options = AnniversaryOptions::parse(json!({"draw":true})).unwrap();
+        assert!(!engine.run_worker(Queue::Anniversary(options)).await);
+        let run = &engine.snapshot().await["run"];
+        assert!(run["message"].as_str().unwrap().contains("暂无可用"));
+        assert!(run["pending"].is_null());
+        assert_eq!(
+            mock.events(),
+            [
+                "anniversaryV2.winterSale.task.claim",
+                "anniversaryV2.winterSale.draw",
+                "membership"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn anniversary_records_only_confirmed_prize_names_without_private_content() {
+        let root = tempfile::tempdir().unwrap();
+        let mock = Mock::new(3, 0);
+        let mut page = anniversary_page();
+        page["tasks"][0]["status"] = json!("DONE");
+        page["winter"]["tasks"][0]["status"] = json!(3);
+        page["tasks"][2]["status"] = json!("TODO");
+        page["tasks"].as_array_mut().unwrap().push(
+            json!({"taskCode":"yearReview","name":"年度回忆","contributionDays":3,"status":"TODO"}),
+        );
+        {
+            let mut data = mock.data.lock().unwrap();
+            data.anniversary_pages.push_back(page.clone());
+            for i in [2, 6, 3] {
+                page["tasks"][i]["status"] = json!("DONE");
+                data.anniversary_pages.push_back(page.clone());
+            }
+        }
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        let engine = fixture(&mock, storage.clone()).await;
+        let options = AnniversaryOptions::parse(json!({"voice":"私人心声","draw":false})).unwrap();
+        assert!(engine.run_worker(Queue::Anniversary(options)).await);
+        let run = storage.read("run.json", Value::Null).await.unwrap();
+        let names: Vec<_> = run["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(prize_name)
+            .collect();
+        assert_eq!(names, ["纪念奖章", "专属铭牌样本", "全平台会员6小时"]);
+        assert!(!run.to_string().contains("私人"));
+        let events = String::from_utf8(storage.read_events().await.unwrap()).unwrap();
+        assert!(!events.contains("私人"));
+        assert!(run["pending"].is_null());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_voice_never_persists_text_or_repeats_on_restart() {
+        for timeout in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = Storage::new(root.path().to_owned()).unwrap();
+            let mock = Mock::new(3, 0);
+            mock.data
+                .lock()
+                .unwrap()
+                .anniversary_pages
+                .push_back(anniversary_page());
+            if timeout {
+                mock.data.lock().unwrap().claim_error = Some(ApiError::unknown("模拟超时"));
+            }
+            let engine = fixture(&mock, storage.clone()).await;
+            let options =
+                AnniversaryOptions::parse(json!({"voice":"仅本次提交的文字","draw":false}))
+                    .unwrap();
+            assert!(!engine.run_worker(Queue::Anniversary(options)).await);
+            let saved = storage.read("run.json", Value::Null).await.unwrap();
+            assert_eq!(saved["pending"]["kind"], "anniversary");
+            assert_eq!(saved["pending"]["taskId"], "anniversaryVoice");
+            assert!(saved["results"].as_array().unwrap().is_empty());
+            assert!(!saved.to_string().contains("仅本次提交的文字"));
+            let restored = fixture(&mock, storage).await;
+            assert!(restored
+                .dispatch("anniversary-start", json!({"draw":false}))
+                .await
+                .is_err());
+            assert_eq!(mock.events(), ["voice.submit"]);
+        }
     }
 
     #[tokio::test]
@@ -1912,10 +2413,12 @@ mod tests {
             let test_engine = Arc::get_mut(&mut engine).unwrap();
             test_engine.tick = Duration::from_millis(10);
             test_engine.buffer = 0.0;
-            let completed =
-                tokio::time::timeout(Duration::from_secs(10), engine.run_worker(vec!["a".into()]))
-                    .await
-                    .unwrap();
+            let completed = tokio::time::timeout(
+                Duration::from_secs(10),
+                engine.run_worker(Queue::Activities(vec!["a".into()])),
+            )
+            .await
+            .unwrap();
             assert_eq!(completed, renewal);
             let snapshot = engine.snapshot().await;
             let run = &snapshot["run"];
@@ -2089,7 +2592,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(10),
-            engine.run_worker(vec!["a".to_owned()]),
+            engine.run_worker(Queue::Activities(vec!["a".to_owned()])),
         )
         .await
         .unwrap();
@@ -2620,7 +3123,96 @@ mod tests {
         mock.claim_release.notify_one();
         assert!(!task.await.unwrap());
         assert_eq!(engine.snapshot().await["run"]["status"], "stopped");
+        let run = &engine.snapshot().await["run"];
+        assert_eq!(
+            run["logs"].as_array().unwrap().last().unwrap()["level"],
+            "info"
+        );
+        assert!(run["durationHistory"].as_array().unwrap().is_empty());
         assert!(!mock.events().iter().any(|e| e == "draw"));
+    }
+
+    #[tokio::test]
+    async fn stopped_run_saves_verified_time_and_counts_its_membership_only_once() {
+        let root = tempfile::tempdir().unwrap();
+        let mock = Mock::new(1, 1);
+        {
+            let mut data = mock.data.lock().unwrap();
+            data.renew_on_draw =
+                Some(data.membership["expiresAt"].as_i64().unwrap() + 3 * 3_600_000);
+        }
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        let mut engine = fixture(&mock, storage.clone()).await;
+        Arc::get_mut(&mut engine).unwrap().tick = Duration::from_millis(20);
+        engine.busy.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn({
+            let engine = engine.clone();
+            async move { execute(&engine).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.snapshot().await["run"]["elapsed"].as_f64().unwrap() == 0.0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        engine.stop().await.unwrap();
+        assert!(!worker.await.unwrap());
+        let saved = storage.read("run.json", Value::Null).await.unwrap();
+        assert_eq!(saved["status"], "stopped");
+        assert!(saved["ownedGameId"].is_null());
+        assert_eq!(saved["durationHistory"][0]["membershipSeconds"], 10800);
+        assert_eq!(
+            saved["durationHistory"][0]["accelerationSeconds"],
+            saved["acceleratedSecondsTotal"]
+        );
+        let last = saved["logs"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["level"], "info");
+        assert!(last["message"].as_str().unwrap().contains("本轮已核验加速"));
+        let restored = fixture(&mock, storage).await;
+        assert_eq!(
+            restored.snapshot().await["run"]["durationHistory"],
+            saved["durationHistory"]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_round_keeps_pending_and_only_uses_new_confirmed_prizes_when_offline() {
+        let root = tempfile::tempdir().unwrap();
+        let mock = Mock::new(1, 0);
+        mock.data.lock().unwrap().membership = crate::membership::unavailable();
+        let engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+        let yesterday = now_ms() - 86_400_000;
+        engine
+            .change(|run| {
+                run["startedAt"] = json!(yesterday);
+                run["results"] =
+                    json!([{"activityId":"anniversary","prizeName":"全平台会员12小时"}]);
+            })
+            .await
+            .unwrap();
+        let start = engine.begin_run(Value::Null, "正在执行").await.unwrap();
+        engine.change(|run| {
+            run["pending"] = json!({"kind":"draw-reconcile"});
+            run["acceleratedSecondsTotal"] = json!(101.25);
+            run["results"].as_array_mut().unwrap().extend([
+                json!({"inventoryDetailId":42,"prizeName":"全平台会员3小时","detail":{"grantStatus":1}}),
+                json!({"inventoryDetailId":"42","prizeName":"全平台会员3小时","detail":{"grantStatus":1}}),
+                json!({"inventoryDetailId":43,"prizeName":"全平台会员1小时","detail":{"grantStatus":0}}),
+            ]);
+        }).await.unwrap();
+        assert!(!engine
+            .finish_run(Some(start), Err("活动核对失败".to_owned()))
+            .await
+            .unwrap());
+        let run = &engine.snapshot().await["run"];
+        assert_eq!(run["status"], "error");
+        assert_eq!(run["pending"]["kind"], "draw-reconcile");
+        assert_eq!(
+            run["durationHistory"],
+            json!([{"time":yesterday,"membershipSeconds":10800,"accelerationSeconds":101.25}])
+        );
+        assert_eq!(mock.events(), ["membership"]);
     }
 
     #[tokio::test]

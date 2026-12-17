@@ -49,15 +49,15 @@ impl Storage {
         }
     }
 
-    pub async fn read_events(&self) -> Result<String, String> {
+    pub async fn read_events(&self) -> Result<Vec<u8>, String> {
         let dir = self.dir.clone();
         let guard = self.queue.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let _lock = directory_lock(&dir)?;
-            match fs::read_to_string(dir.join("events.jsonl")) {
+            match fs::read(dir.join("events.jsonl")) {
                 Ok(contents) => Ok(contents),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
                 Err(e) => Err(format!("读取事件日志失败：{e}")),
             }
         })
@@ -418,14 +418,14 @@ mod tests {
     async fn missing_event_log_reads_as_empty() {
         let root = tempfile::tempdir().unwrap();
         let storage = Storage::new(root.path().to_owned()).unwrap();
-        assert_eq!(storage.read_events().await.unwrap(), "");
+        assert!(storage.read_events().await.unwrap().is_empty());
         storage
             .log(&json!({"time":1,"message":"test"}))
             .await
             .unwrap();
         assert_eq!(
             storage.read_events().await.unwrap(),
-            "{\"message\":\"test\",\"time\":1}\n"
+            b"{\"message\":\"test\",\"time\":1}\n"
         );
     }
 

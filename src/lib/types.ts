@@ -40,6 +40,29 @@ export interface Activity {
   error?: string;
 }
 
+interface AnniversaryGame {
+  gameId: number;
+  gameName: string;
+}
+
+export interface AnniversaryProgress {
+  tasks: { taskCode: string; name: string; contributionDays: number; status: string }[];
+  rounds: { dropDate: number; status: string }[];
+  shareCount: number;
+  pendingCount: number;
+  poolValue: number;
+  countdownTargetTime: number | null;
+  championGames: AnniversaryGame[];
+  winterGame: AnniversaryGame | null;
+  winter: {
+    lotteryTicket: number;
+    startTime: number;
+    endTime: number;
+    status: number;
+    tasks: { taskId?: TaskId; type: number; status: number; title: string; subTitle: string }[];
+  };
+}
+
 export interface GameMapping {
   gameId: number;
   gameName: string;
@@ -120,6 +143,7 @@ export interface PendingOperation {
   activityId?: string;
   activityName?: string;
   taskId?: TaskId;
+  taskName?: string;
   startedAt?: Timestamp;
   beforeTickets?: number;
   inventoryDetailId?: string | number | null;
@@ -136,15 +160,16 @@ export interface RunState {
   group: TaskGroup | null;
   elapsed: number;
   message?: string;
-  membershipEarned?: string;
+  membershipEarned?: string | null;
   acceleratedSecondsTotal?: number;
   durationHistory?: DurationHistoryRecord[];
   ownedGameId?: number | null;
   cleanupError?: string | null;
   day?: string;
-  plan?: Plan;
+  plan?: Plan | null;
   selectedIds?: string[];
   autoClickTasks?: boolean;
+  anniversary?: boolean;
   startedAt?: Timestamp;
 }
 
@@ -179,6 +204,7 @@ export interface Snapshot {
   authenticated: boolean;
   updatedAt: Timestamp | null;
   activities: Activity[];
+  anniversary?: AnniversaryProgress | null;
   mappings: Record<string, GameMapping>;
   plan: Plan;
   run: RunState;
@@ -192,7 +218,8 @@ export interface ReleaseUpdate {
 }
 
 export type DispatchRequest =
-  | { action: 'connect' | 'membership' | 'stop' | 'stop-owned' | 'cancel-shutdown'; payload: Record<string, never> }
+  | { action: 'connect' | 'membership' | 'stop' | 'stop-owned' | 'cancel-shutdown' | 'anniversary-refresh'; payload: Record<string, never> }
+  | { action: 'anniversary-start'; payload: { voice?: string; championGameId?: number; draw: boolean } }
   | { action: 'client-settings'; payload: ClientSettings }
   | { action: 'app-settings'; payload: AppSettings }
   | { action: 'scan'; payload: { publicOnly?: boolean } }

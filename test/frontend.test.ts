@@ -19,13 +19,81 @@ import {
   taskStatus,
   validateActivityUrl,
 } from '../src/lib/format';
-import type { Activity, ActivityTask, GameMapping } from '../src/lib/types';
+import type { Activity, ActivityTask, AnniversaryProgress, GameMapping, RunState } from '../src/lib/types';
 import { filterActivities, focusedActivity } from '../src/lib/workspace';
 import { buildDurationTrend, formatTrendDuration } from '../src/lib/durationTrend';
 import { render } from 'svelte/server';
 import MembershipInfo from '../src/lib/MembershipInfo.svelte';
 import ClientSettingsPanel from '../src/lib/ClientSettingsPanel.svelte';
 import UpdateBanner from '../src/lib/UpdateBanner.svelte';
+import Anniversary from '../src/lib/Anniversary.svelte';
+import DurationTrend from '../src/lib/DurationTrend.svelte';
+import RecordList from '../src/lib/RecordList.svelte';
+
+describe('周年庆任务', () => {
+  const now = Date.UTC(2026, 11, 17, 4);
+  const progress: AnniversaryProgress = {
+    tasks: [
+      { taskCode: 'winterSaleBuy', name: '完成 1 次冬促抽奖', contributionDays: 1, status: 'DONE' },
+      { taskCode: 'growthStory', name: '查看周年庆纪念勋章', contributionDays: 2, status: 'TODO' },
+      { taskCode: 'anniversaryVoice', name: '种下一份周年心声', contributionDays: 3, status: 'TODO' },
+      { taskCode: 'championLine', name: '冠军专线', contributionDays: 3, status: 'TODO' },
+      { taskCode: 'anniversaryPay', name: '购买活动商品', contributionDays: 5, status: 'TODO' },
+    ],
+    rounds: [{ dropDate: Date.UTC(2026, 11, 18, 16), status: 'WAIT' }],
+    countdownTargetTime: Date.UTC(2026, 11, 18, 16), shareCount: 3, pendingCount: 0, poolValue: 123456,
+    championGames: [{ gameId: 12, gameName: '测试游戏' }], winterGame: null,
+    winter: { startTime: now, endTime: now + 86400000, status: 1, lotteryTicket: 2,
+      tasks: [{ title: '签到', subTitle: '每天 1 次', type: 12, status: 3 }] },
+  };
+  const run: RunState = { status: 'idle', logs: [], results: [], pending: null, elapsed: 0, group: null };
+  const snapshot = { connection: { connected: true, loggedIn: true }, anniversary: progress, run };
+  const props = { snapshot, now, locked: false, busyAction: null, runBusy: false, stopDisabled: true,
+    onaction: async () => true, onstop: () => {} };
+
+  it('显示北京时间掉宝日，抽奖完成时禁止重复抽取，心声和专线默认跳过', () => {
+    const { body } = render(Anniversary, { props });
+    expect(body).toContain('2026/12/19');
+    expect(body).toContain('123,456');
+    expect(body).toContain('剩余 2 次抽奖');
+    expect(body).toMatch(/type="checkbox"[^>]*disabled/);
+    expect(body).toMatch(/id="anniversary-voice"[^>]*maxlength="50"/);
+    expect(body).toContain('本轮不申请');
+    expect(body).toContain('手动购买');
+    expect(body).toMatch(/<button[^>]*class="primary"(?![^>]*disabled)[^>]*>/);
+  });
+
+  it('待核对时禁止再次执行，断开后隐藏账号进度并保留停止入口', () => {
+    const pending = { ...run, pending: { kind: 'anniversary', taskId: 'growthStory' } };
+    const blocked = render(Anniversary, { props: { ...props, snapshot: { ...snapshot, run: pending } } }).body;
+    expect(blocked).toMatch(/class="primary"[^>]*disabled/);
+    const disconnected = render(Anniversary, { props: { ...props, runBusy: true, stopDisabled: false,
+      snapshot: { ...snapshot, connection: { connected: false, loggedIn: false } } } }).body;
+    expect(disconnected).not.toContain('123,456');
+    expect(disconnected).toContain('停止任务');
+  });
+
+  it('没有可加速游戏、有效任务编号或可用抽奖次数时，跳过无法执行的项目', () => {
+    const acceleration = { taskCode: 'winterFreeGame', name: '冬促加速', contributionDays: 1, status: 'TODO' };
+    const daily = { title: '每日加速', subTitle: '', type: 14, status: 1, taskId: '007' };
+    const drawTask = { taskCode: 'winterSaleBuy', name: '冬促抽奖', contributionDays: 1, status: 'TODO' };
+    const activity = { ...progress, tasks: [acceleration, drawTask],
+      winter: { ...progress.winter, lotteryTicket: 0, tasks: [daily, { title: '签到', subTitle: '', type: 12, status: 1 }] } };
+    const view = (anniversary: AnniversaryProgress, clock = now) => render(Anniversary, {
+      props: { ...props, now: clock, snapshot: { ...snapshot, anniversary } },
+    }).body;
+    const empty = view(activity);
+    expect(empty).toContain('暂无抽奖次数');
+    expect(empty).toMatch(/type="checkbox"[^>]*disabled/);
+    expect(empty).toMatch(/class="primary"[^>]*disabled/);
+
+    const available = { ...activity, winter: { ...activity.winter, tasks: [{ ...daily, status: 2 }] } };
+    expect(view(available)).toMatch(/class="primary"(?![^>]*disabled)[^>]*>/);
+    expect(view(available)).not.toMatch(/type="checkbox"[^>]*disabled/);
+    expect(view(available, activity.winter.endTime + 1)).toMatch(/class="primary"[^>]*disabled/);
+    expect(view({ ...activity, tasks: [{ ...acceleration, status: 'DONE' }] })).toMatch(/class="primary"(?![^>]*disabled)[^>]*>/);
+  });
+});
 
 describe('更新横幅', () => {
   it('仅在启动时检查一次更新，定时器用于本机状态轮询与关机倒计时', () => {
@@ -122,6 +190,27 @@ describe('会员到期时间', () => {
   });
 });
 
+describe('奖励记录', () => {
+  it('精简周年庆奖励只显示奖品、活动和时间，旧奖励保留详情和编号', () => {
+    const reward = { activityName: 'biubiu 周年庆', prizeName: '纪念勋章', time: Date.UTC(2026, 11, 17, 4) };
+    const simple = render(RecordList, { props: { kind: 'rewards', rewards: [reward] } }).body;
+    expect(simple).toContain('纪念勋章');
+    expect(simple).toContain('biubiu 周年庆');
+    expect(simple).toContain('2026/12/17 12:00:00');
+    expect(simple).not.toContain('查看返回详情');
+    expect(simple).not.toContain('<pre>');
+
+    const old = render(RecordList, { props: { kind: 'rewards', rewards: [
+      { ...reward, inventoryDetailId: '001', detail: { award: '奖品详情' }, result: { award: '初始结果' } },
+      { ...reward, detail: null, result: { award: '只有结果' } },
+    ] } }).body;
+    expect(old).toContain('奖品记录编号：001');
+    expect(old).toContain('奖品详情');
+    expect(old).not.toContain('初始结果');
+    expect(old).toContain('只有结果');
+  });
+});
+
 const activities: Activity[] = [
   { id: 'a', name: '周末加速福利', url: '', tasks: [task({ gameName: 'Counter-Strike 2' })] },
   { id: 'b', name: '限时抽奖活动', url: '', tasks: [task({ title: '完成每日签到' })] },
@@ -167,6 +256,32 @@ describe('桌面活动工作区', () => {
         accelerationSeconds: 0,
         accelerationComplete: false,
       });
+    });
+
+    it('同一天和同一周的部分加速记录保留已核验秒数，图表标明缺口', () => {
+      const time = Date.now();
+      const mixed = [
+        { time, membershipSeconds: 3600, accelerationSeconds: null },
+        { time, membershipSeconds: 0, accelerationSeconds: 750 },
+      ];
+      for (const range of ['day', 'week'] as const) {
+        expect(buildDurationTrend(mixed, range, time).at(-1)).toMatchObject({
+          accelerationSeconds: 750, accelerationComplete: false,
+        });
+      }
+      const { body } = render(DurationTrend, { props: { history: mixed } });
+      expect(body).toContain('主动停止和异常中断');
+      expect(body).toContain('已发放的会员奖品');
+      expect(body).toContain('<strong>12 分钟</strong>');
+      expect(body).toMatch(/class="trend-bar acceleration"[^>]*height="[1-9][^"]*"[^>]*>\s*<title>[^<]*12 分钟（记录不完整）/);
+    });
+
+    it('仅有缺失记录时显示未记录，短于一分钟的已核验进度显示秒数', () => {
+      const entry = { time: Date.now(), membershipSeconds: 3600, accelerationSeconds: null };
+      const unknown = render(DurationTrend, { props: { history: [entry] } }).body;
+      expect(unknown.match(/<strong>未记录<\/strong>/g)).toHaveLength(2);
+      const partial = render(DurationTrend, { props: { history: [entry, { ...entry, accelerationSeconds: 25.75 }] } }).body;
+      expect(partial).toContain('25 秒（记录不完整）');
     });
   });
 

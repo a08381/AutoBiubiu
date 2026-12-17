@@ -88,6 +88,9 @@ async fn dispatch(
         if action == "cancel-shutdown" {
             return state.smoke.cancel_shutdown();
         }
+        if action == "anniversary-refresh" {
+            return Ok(serde_json::json!({"ok":true}));
+        }
         if !matches!(action.as_str(), "client-settings" | "app-settings") {
             return Err("冒烟测试模式不执行客户端操作".to_owned());
         }

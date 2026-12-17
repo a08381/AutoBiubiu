@@ -5,6 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{
     HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, ORIGIN as ORIGIN_HEADER, REFERER, USER_AGENT,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -28,13 +29,13 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn known(message: impl Into<String>) -> Self {
+    pub(crate) fn known(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             definitive: true,
         }
     }
-    fn unknown(message: impl Into<String>) -> Self {
+    pub(crate) fn unknown(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             definitive: false,
@@ -48,6 +49,121 @@ impl std::fmt::Display for ApiError {
 }
 impl std::error::Error for ApiError {}
 
+fn anniversary_data(response: &Value) -> Result<&Value, ApiError> {
+    let state = response["state"]["code"].as_u64();
+    if response["code"] == 200 {
+        if let Some(code) = state.filter(|code| *code > 0 && *code != 2_000_000) {
+            return Err(ApiError::known(format!(
+                "周年庆请求被拒绝（{code}），请在客户端查看活动状态"
+            )));
+        }
+        if state == Some(2_000_000)
+            && response["isSuccess"] != false
+            && response["data"]["success"] != false
+        {
+            return Ok(&response["data"]);
+        }
+    }
+    Err(ApiError::unknown(
+        "周年庆请求结果不明，请在客户端核对活动状态",
+    ))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AnniversaryProgress {
+    #[serde(flatten)]
+    pub(crate) page: AnniversaryPage,
+    pub(crate) winter: WinterSale,
+    pub(crate) winter_game: Option<WinterGame>,
+    pub(crate) champion_games: Vec<ChampionGame>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AnniversaryPage {
+    pub(crate) tasks: Vec<AnniversaryTask>,
+    pub(crate) rounds: Vec<AnniversaryRound>,
+    pub(crate) share_count: u64,
+    pub(crate) pending_count: u64,
+    pub(crate) pool_value: u64,
+    pub(crate) countdown_target_time: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AnniversaryTask {
+    pub(crate) task_code: String,
+    pub(crate) name: String,
+    pub(crate) contribution_days: u64,
+    pub(crate) status: String,
+    #[serde(skip_serializing)]
+    target_url: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AnniversaryRound {
+    pub(crate) drop_date: i64,
+    pub(crate) status: String,
+}
+
+#[derive(Deserialize)]
+struct ChampionGames {
+    games: Vec<ChampionGame>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChampionGame {
+    pub(crate) game_id: std::num::NonZeroU64,
+    pub(crate) game_name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WinterGame {
+    pub(crate) game_id: i64,
+    pub(crate) game_name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WinterSale {
+    pub(crate) lottery_ticket: u64,
+    pub(crate) start_time: i64,
+    pub(crate) end_time: i64,
+    pub(crate) status: i64,
+    pub(crate) tasks: Vec<WinterTask>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WinterTask {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) task_id: Option<WinterTaskId>,
+    #[serde(rename = "type")]
+    pub(crate) kind: i64,
+    pub(crate) status: i64,
+    pub(crate) title: String,
+    pub(crate) sub_title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum WinterTaskId {
+    Number(serde_json::Number),
+    Text(#[serde(deserialize_with = "winter_task_id_text")] String),
+}
+
+fn winter_task_id_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let id = String::deserialize(input)?;
+    if id.is_empty() {
+        return Err(serde::de::Error::custom("冬促任务编号不能为空"));
+    }
+    Ok(id)
+}
+
 pub struct Backend {
     pub activities: Vec<Value>,
     pub mappings: Value,
@@ -55,6 +171,7 @@ pub struct Backend {
     pub updated_at: Value,
     pub connection: Value,
     pub membership: Value,
+    pub(crate) anniversary: Value,
     storage: Storage,
     entries: Vec<Value>,
     pub client_settings: crate::client_settings::ClientSettings,
@@ -122,6 +239,7 @@ impl Backend {
             updated_at: saved["updatedAt"].clone(),
             connection: json!({"connected":false,"loggedIn":false}),
             membership: crate::membership::unavailable(),
+            anniversary: Value::Null,
             storage,
             client_settings: crate::client_settings::ClientSettings {
                 executable_path: executable_path.to_string_lossy().into_owned(),
@@ -142,6 +260,7 @@ impl Backend {
         self.cdp = None;
         self.connection = json!({"connected":false,"loggedIn":false});
         self.membership = crate::membership::unavailable();
+        self.anniversary = Value::Null;
     }
 
     pub async fn save_client_settings(&mut self, payload: &Value) -> Result<Value, String> {
@@ -173,7 +292,8 @@ impl Backend {
         let started = Instant::now();
         self.connection_trace("attach", format!("检查本机调试端口 {port}"))
             .await?;
-        if let Err(error) = self.attach_client().await {
+        let mut waited_for_port = false;
+        while let Err(error) = self.attach_client().await {
             self.connection_trace(
                 "attach-unavailable",
                 format!(
@@ -185,10 +305,20 @@ impl Backend {
             // Windows 的 ConnectEx 可能在约 2 秒后才报告 ConnectionRefused。
             // 不再用更短的 TCP 超时判断空闲端口，否则根本到不了客户端启动步骤。
             // 临时绑定仅验证所选监听地址是否可用，立即释放后交给客户端。
-            let probe = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
-                format!("端口 {port} 已被占用或不允许监听（{e}），未启动客户端。原连接错误：{error}。请检查客户端或更换端口。")
-            })?;
-            drop(probe);
+            if let Err(e) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                // 客户端重启时旧端口可能还在释放，先给现有窗口一次就绪机会。
+                if waited_for_port || e.kind() != std::io::ErrorKind::AddrInUse {
+                    return Err(format!("端口 {port} 已被占用或不允许监听（{e}），未启动客户端。原连接错误：{error}。请检查客户端或更换端口。"));
+                }
+                waited_for_port = true;
+                self.connection_trace(
+                    "wait-port",
+                    format!("端口 {port} 仍在使用，正在重新确认客户端状态"),
+                )
+                .await?;
+                sleep(Duration::from_millis(500)).await;
+                continue;
+            }
             self.connection_trace(
                 "launch",
                 format!(
@@ -212,6 +342,7 @@ impl Backend {
             }).await.map_err(|_| {
                 format!("已发送 biubiu 启动请求，但端口 {port} 的调试页面未就绪：{last_error}。请检查客户端是否正常打开。")
             })?;
+            break;
         }
         self.connection_trace(
             "renderer-ready",
@@ -369,6 +500,98 @@ impl Backend {
             .await?;
         self.activities = activities;
         Ok(activity)
+    }
+
+    pub(crate) async fn refresh_anniversary(&mut self) -> Result<AnniversaryProgress, String> {
+        self.anniversary = Value::Null;
+        if self.connection["connected"] != true {
+            return Err("请先连接客户端，再刷新周年庆活动".to_owned());
+        }
+        if !self.logged_in().await? {
+            return Err("请先在 biubiu 客户端登录".to_owned());
+        }
+        let response = self.ipc("anniversary_drop_page_get", json!({})).await?;
+        let page =
+            AnniversaryPage::deserialize(anniversary_data(&response).map_err(|e| e.message)?)
+                .map_err(|_| "周年庆任务或场次数据格式无效".to_owned())?;
+        let champion: ChampionGames = self
+            .anniversary_api("championline.lottery.game.list")
+            .await?;
+        let winter: WinterSale = self
+            .anniversary_api("anniversaryV2.winterSale.page.get")
+            .await?;
+        let progress = AnniversaryProgress {
+            winter_game: self.winter_game(&page.tasks).await?,
+            page,
+            winter,
+            champion_games: champion.games,
+        };
+        self.anniversary = json!(progress);
+        Ok(progress)
+    }
+
+    async fn anniversary_api<T: serde::de::DeserializeOwned>(
+        &mut self,
+        api: &str,
+    ) -> Result<T, String> {
+        let response = self
+            .ipc("anniversary_api", json!({"api":api,"data":{}}))
+            .await?;
+        T::deserialize(&anniversary_data(&response).map_err(|e| e.message)?["data"])
+            .map_err(|_| "周年庆子活动数据格式无效".to_owned())
+    }
+
+    pub(crate) async fn anniversary_ipc(
+        &mut self,
+        command: &str,
+        data: Value,
+    ) -> Result<Value, ApiError> {
+        let response = self.ipc(command, data).await.map_err(ApiError::unknown)?;
+        let data = anniversary_data(&response)?;
+        Ok(data.get("data").unwrap_or(data).clone())
+    }
+
+    async fn winter_game(
+        &mut self,
+        tasks: &[AnniversaryTask],
+    ) -> Result<Option<WinterGame>, String> {
+        let Some(link) = tasks
+            .iter()
+            .find(|task| task.task_code == "winterFreeGame")
+            .and_then(|task| task.target_url.as_deref())
+            .and_then(|url| Url::parse(url).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(game_set_id) = link
+            .query_pairs()
+            .find(|(key, _)| key == "gameSetId")
+            .and_then(|(_, id)| id.parse::<std::num::NonZeroU64>().ok())
+        else {
+            return Ok(None);
+        };
+        let response = self
+            .ipc(
+                "get-game-set-by-ids",
+                json!({"gameSetId":game_set_id,"page":1}),
+            )
+            .await?;
+        let games = response["list"].as_array().ok_or("冬促游戏列表格式无效")?;
+        let now = domain::now_ms();
+        Ok(games.iter().find_map(|game| {
+            let info = &game["gameInfo"];
+            let game_id = positive_integer(&info["gameId"])?;
+            game["areaList"].as_array()?.first()?;
+            game["speedupModelList"].as_array()?.first()?;
+            let name = game_name(game);
+            (info["platformId"] == domain::PC_PLATFORM
+                && !name.is_empty()
+                && FreeAccess::from_game(info, false).kind(now).is_some())
+            .then(|| WinterGame {
+                game_id,
+                game_name: name.to_owned(),
+            })
+        }))
     }
 
     pub async fn status(&mut self) -> Result<Value, String> {
@@ -826,7 +1049,13 @@ impl Backend {
             ))
             .send()
             .await
-            .map_err(|_| "本地调试连接失败，请点击“连接客户端”".to_owned())?;
+            .map_err(|error| {
+                if error.is_timeout() {
+                    "本地调试端口响应超时".to_owned()
+                } else {
+                    "本地调试连接失败，请点击“连接客户端”".to_owned()
+                }
+            })?;
         if !response.status().is_success() {
             return Err("读取 biubiu 调试页面失败".to_owned());
         }
@@ -879,6 +1108,7 @@ impl Backend {
             self.cdp = None;
             self.connection = json!({"connected":false,"loggedIn":false});
             self.membership = crate::membership::unavailable();
+            self.anniversary = Value::Null;
         }
         result
     }
@@ -913,6 +1143,7 @@ impl Backend {
         if !logged_in {
             self.session = None;
             self.authenticated = false;
+            self.anniversary = Value::Null;
         }
         Ok(logged_in)
     }
@@ -1632,6 +1863,48 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn anniversary_summary_keeps_only_display_fields_and_typed_task_ids() {
+        let raw = json!({
+            "tasks":[{"taskCode":"winterFreeGame","name":"加速","contributionDays":1,
+                "status":"TODO","targetUrl":"biubiu:command://jump_game_set?gameSetId=12"}],
+            "rounds":[],"shareCount":1,"pendingCount":0,"poolValue":2,"broadcasts":[{}],
+            "championGames":[{"gameId":42,"gameName":"游戏","extra":true}],
+            "winter":{"lotteryTicket":0,"startTime":1,"endTime":2,"status":1,"wish":{},
+                "tasks":[
+                    {"taskId":7,"type":14,"status":1,"title":"加速","subTitle":""},
+                    {"taskId":"007","type":9,"status":2,"title":"浏览","subTitle":""},
+                    {"type":8,"status":1,"title":"邀请","subTitle":""}
+                ]}
+        });
+        let progress: AnniversaryProgress = serde_json::from_value(raw).unwrap();
+        let summary = json!(progress);
+        assert_eq!(summary["tasks"][0]["taskCode"], "winterFreeGame");
+        assert!(summary["tasks"][0].get("targetUrl").is_none());
+        assert!(summary.get("broadcasts").is_none());
+        assert!(summary["winter"].get("wish").is_none());
+        assert_eq!(
+            summary["championGames"][0],
+            json!({"gameId":42,"gameName":"游戏"})
+        );
+        let tasks = &summary["winter"]["tasks"];
+        assert_eq!(tasks[0]["taskId"], 7);
+        assert_eq!(tasks[1]["taskId"], "007");
+        assert!(tasks[2].get("taskId").is_none());
+        assert!(serde_json::from_value::<WinterTaskId>(json!("")).is_err());
+    }
+
+    #[test]
+    fn anniversary_rejects_failed_responses_even_with_data() {
+        let mut response = json!({"code":200,"state":{"code":2_000_000},"data":{"tasks":[]}});
+        assert_eq!(anniversary_data(&response).unwrap(), &response["data"]);
+        response["data"]["success"] = json!(false);
+        assert!(anniversary_data(&response).is_err());
+        response["data"]["success"] = json!(true);
+        response["state"]["code"] = json!(1);
+        assert!(anniversary_data(&response).is_err());
+    }
+
     async fn read_request_headers(socket: &mut TcpStream) {
         let mut lines = BufReader::new(socket).lines();
         while let Some(line) = lines.next_line().await.unwrap() {
@@ -2170,7 +2443,7 @@ mod tests {
         assert_eq!(backend.mappings["example:1"]["gameId"], 200);
         assert_eq!(backend.mappings["example:1"]["platformId"], 6);
         assert!(backend.mappings["example:2"].is_null());
-        let events = storage.read_events().await.unwrap();
+        let events = String::from_utf8(storage.read_events().await.unwrap()).unwrap();
         let diagnostic = events
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -2528,6 +2801,10 @@ mod tests {
         let error = backend.connect().await.unwrap_err();
         assert!(error.contains("已被占用"), "{error}");
         assert_eq!(backend.connection["connected"], false);
+        let trace = String::from_utf8(backend.storage.read_events().await.unwrap()).unwrap();
+        assert_eq!(trace.matches("wait-port").count(), 1);
+        assert_eq!(trace.matches("attach-unavailable").count(), 2);
+        assert!(!trace.contains("准备启动客户端"));
         server.await.unwrap();
     }
 

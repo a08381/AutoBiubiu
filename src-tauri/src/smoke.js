@@ -1,6 +1,6 @@
 (() => {
   const report = { rendered: false, ipc: false, importValidation: false, operationsBlocked: false,
-    navigation: false, themeSwitch: false, activityFilter: false, activitySelection: false,
+    navigation: false, anniversary: false, themeSwitch: false, activityFilter: false, activitySelection: false,
     activityDetails: false, windowControls: false, desktopLayout: false, membershipDisplay: false, clientSettings: false,
     updateBanner: false, shutdownBanner: false };
   const internals = window.__TAURI_INTERNALS__;
@@ -110,6 +110,25 @@
     const clickTasks = document.querySelector('.click-tasks input');
     if (!clickTasks || clickTasks.checked) return send({ error: '点击任务选项缺失或默认开启' });
     click('.click-tasks input');
+
+    click('.nav-rail button[title="周年庆"]');
+    const anniversary = await waitFor(() => document.querySelector('.anniversary'));
+    if (state.anniversary) {
+      const voice = await waitFor(() => anniversary.querySelector('#anniversary-voice:not(:disabled)'));
+      inputValue(voice, '周年庆测试草稿');
+      inputValue(anniversary.querySelector('#champion-game'), '42');
+      await new Promise((resolve) => setTimeout(resolve, 2200));
+      const start = anniversary.querySelector('.anniversary-actions .primary');
+      const bounds = start.getBoundingClientRect();
+      click('.anniversary-actions .primary');
+      const dialog = await waitFor(() => document.querySelector('dialog[aria-labelledby="anniversary-confirm-title"][open]'));
+      report.anniversary = !!dialog && dialog.textContent.includes('周年庆测试草稿') && dialog.textContent.includes('测试游戏')
+        && anniversary.querySelector('.click-tasks input').disabled && bounds.bottom <= innerHeight
+        && anniversary.querySelector('.records-content').scrollWidth <= anniversary.clientWidth + 1;
+      dialog?.close();
+    } else {
+      report.anniversary = !!anniversary?.querySelector('button:disabled') && !anniversary.querySelector('.anniversary-task');
+    }
 
     click('.nav-rail button[title="我的奖励"]');
     const rewardsPage = await waitFor(() => document.querySelector('#page-title')?.textContent === '我的奖励');

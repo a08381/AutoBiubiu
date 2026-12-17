@@ -251,6 +251,24 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; background:
 .records-content { flex: 1; overflow: auto; min-height: 0; }
 .records-content > .record-list { min-height: 100%; }
 .records-content .empty-state { min-height: 360px; }
+.anniversary { font-size: 12px; }
+.anniversary .records-toolbar button { flex-shrink: 0; }
+.drop-calendar, .drop-calendar > span { display: flex; align-items: center; gap: 8px; }
+.drop-calendar { flex-wrap: wrap; gap: 6px 20px; }
+.drop-summary { margin: 0; padding: 15px 22px; border: 0; border-bottom: 1px solid var(--line); background: linear-gradient(105deg, var(--accent-soft), var(--subtle)); }
+.drop-summary dt { font-size: 11px; }
+.drop-summary dd { margin-top: 3px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.drop-summary > div:first-child dd { color: var(--accent); font-weight: 600; }
+.anniversary-columns { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
+.anniversary-columns > section { padding: 18px 22px; }
+.anniversary-columns > section + section { border-left: 1px solid var(--line); }
+.anniversary-columns .muted { font-size: 11px; }
+.anniversary-columns .click-tasks { margin: 15px 0 0; }
+.anniversary-task { display: flex; align-items: center; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--line); }
+.anniversary-task > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.anniversary-task + p { margin-top: 12px; }
+.anniversary-actions { border: 0; border-top: 1px solid var(--line); background: var(--subtle); }
+.anniversary-actions p { color: var(--muted); }
 .reward { display: flex; align-items: flex-start; gap: 14px; padding: 20px; border-bottom: 1px solid var(--line); }
 .reward > div { flex: 1; min-width: 0; }
 .reward-icon { padding: 10px; display: flex; background: var(--subtle); border-radius: 8px; color: var(--muted); }
@@ -367,6 +385,8 @@ dialog .error { margin: 12px 0; white-space: pre-wrap; }
   .workbench { grid-template-columns: minmax(0, 1fr) 220px; gap: 10px; }
   .activity-browser { grid-template-columns: 190px minmax(0, 1fr); }
   .activity-search { width: 180px; }
+  .anniversary-columns > section, .drop-summary { padding: 13px 15px; }
+  .anniversary-task { gap: 8px; padding: 10px 0; }
   .command-actions button { padding-inline: 8px; font-size: 11px; }
   .command-divider { margin-inline: 2px; }
   .plan-summary small { font-size: 9px; }
@@ -392,6 +412,8 @@ dialog .error { margin: 12px 0; white-space: pre-wrap; }
   .execution-pane { overflow: visible; }
   .live-log { min-height: 180px; max-height: 300px; }
   .settings-page, .records-page { flex: none; overflow: visible; }
+  .anniversary-columns { grid-template-columns: minmax(0, 1fr); }
+  .drop-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .trend-page { flex: none; overflow: visible; }
   .trend-charts { grid-template-columns: minmax(0, 1fr); }
   .trend-summary { gap: 8px; }

@@ -2,6 +2,7 @@
   import packageInfo from '../package.json';
   import { onMount } from 'svelte';
   import ActivityCard from './lib/ActivityCard.svelte';
+  import Anniversary from './lib/Anniversary.svelte';
   import Icon from './lib/Icon.svelte';
   import TitleBar from './lib/TitleBar.svelte';
   import MembershipInfo from './lib/MembershipInfo.svelte';
@@ -43,16 +44,17 @@
   // 窗口重载和公开导入一律视为缓存。
   // 只有显式核对账号并读回最新状态后，才标记为已核对。
   let publicView = $state(true);
-  let page = $state<'activities' | 'rewards' | 'logs' | 'trend' | 'settings'>('activities');
+  let page = $state<'activities' | 'anniversary' | 'rewards' | 'logs' | 'trend' | 'settings'>('activities');
   let activityQuery = $state('');
   let onlySelected = $state(false);
   let focusedId = $state<string | null>(null);
   let theme = $state<'light' | 'dark' | 'system'>('light');
   let systemDark = $state(false);
   const dark = $derived(theme === 'dark' || (theme === 'system' && systemDark));
-  const pageTitles = { activities: '活动', rewards: '我的奖励', logs: '执行日志', trend: '时长趋势', settings: '设置' };
+  const pageTitles = { activities: '活动', anniversary: '周年庆', rewards: '我的奖励', logs: '执行日志', trend: '时长趋势', settings: '设置' };
   const pageDescriptions = {
     activities: '整理活动，剩下的交给 AutoBiubiu。',
+    anniversary: '掉宝日当天将 biubiu 切到前台或发起加速，即可获得当轮掉宝。',
     rewards: '每一次收获，都好好留在这里。',
     logs: '查看最近的任务执行过程与状态。',
     trend: '按天或按周回看获得的会员时长与有效加速时长。',
@@ -88,6 +90,8 @@
   const accountVerified = $derived(Boolean(snapshot?.authenticated) && !publicView);
   const connected = $derived(Boolean(snapshot?.connection.connected));
   const runBusy = $derived(run?.status === 'starting' || run?.status === 'running' || run?.status === 'stopping');
+  const showActivityIdle = $derived(page === 'activities' && run?.anniversary && !runBusy);
+  const stopDisabled = $derived(!runBusy || run?.status === 'stopping' || stopBusy || utilityBusy === 'exit');
   const editingLocked = $derived(!snapshot || Boolean(stateError) || runBusy || stopBusy
     || Boolean(snapshot.operation) || busyAction !== null || utilityBusy === 'exit');
   const visibleActivities = $derived(filterActivities(activities, activityQuery, selected, onlySelected));
@@ -109,7 +113,9 @@
     ? snapshot?.mappings[taskKey(mappingTarget.activity.id, mappingTarget.task.id)] : undefined);
   const savedMapping = $derived(currentMapping && matchesPlatform(currentMapping.platformId, mappingPlatformId)
     ? currentMapping : undefined);
-  const pendingActivity = $derived(activities.find((activity) => activity.id === run?.pending?.activityId));
+  const anniversaryPending = $derived(run?.pending?.kind === 'anniversary');
+  const pendingActivity = $derived(anniversaryPending ? undefined : activities.find((activity) => activity.id === run?.pending?.activityId));
+  const pendingHelp = $derived(anniversaryPending ? '请在 biubiu 周年庆页面核对任务进度和奖励记录。' : '请在官方活动页查看任务和“我的奖励”，核对后继续。');
   const pendingKey = $derived(JSON.stringify(run?.pending ?? null));
   const reconcileChanged = $derived(reconcileKey !== pendingKey);
   const backgroundError = $derived(run?.cleanupError
@@ -118,10 +124,12 @@
     ? snapshot.connection.loggedIn ? '客户端已连接 · 已登录' : '客户端已连接 · 请登录'
     : '尚未连接客户端');
   const accessLabels = { member: '会员有效', 'limited-free': '限免时段', 'free-catalog': '免费目录' };
-  const runTitle = $derived(run?.status === 'running' && run.group
+  const runTitle = $derived(showActivityIdle ? statusLabels.idle : run?.status === 'running' && run.group
     ? `正在加速 · ${platformLabel(run.group.platformId ?? PC_PLATFORM_ID)} · ${run.group.gameName}${run.group.access ? ` · ${accessLabels[run.group.access]}` : ''}`
-    : run ? statusLabels[run.status] || run.status : '读取运行状态');
-  const runDetail = $derived(run?.status === 'running' && run.group
+    : run ? (run.anniversary ? '周年庆 · ' : '') + (statusLabels[run.status] || run.status) : '读取运行状态');
+  const runDetail = $derived(showActivityIdle ? '选好活动，连接客户端后开始。'
+    : run?.anniversary ? run.message || '请前往周年庆页查看任务进度。'
+    : run?.status === 'running' && run.group
     ? `本组 ${run.group.tasks.length} 个任务 · 达标后等待 5 秒结算缓冲，再核对并领取`
     : run?.status === 'stopping' ? '正在等待当前请求结束并停止加速，请稍候。'
     : run?.status === 'completed' && rewards[0]?.prizeName
@@ -405,6 +413,13 @@
     if (mounted && saved && epoch === mappingEpoch) mappingDialog?.close();
   }
 
+  function showAnniversary(): void {
+    page = 'anniversary';
+    if (!editingLocked && !run?.pending && !run?.ownedGameId && connected && snapshot?.connection.loggedIn) {
+      void mutate({ action: 'anniversary-refresh', payload: {} });
+    }
+  }
+
   function showReconcile(): void {
     if (editingLocked || !run?.pending) return;
     reconcileError = '';
@@ -415,7 +430,7 @@
 
   async function reconcile(): Promise<void> {
     if (!reconcileChecked) {
-      report('请先在官方活动页核对任务状态和“我的奖励”，再勾选确认。', 'reconcile');
+      report(pendingHelp, 'reconcile');
       return;
     }
     if (!run?.pending || reconcileChanged) {
@@ -423,8 +438,10 @@
       report('待核对记录已更新，请关闭窗口并查看最新状态。', 'reconcile');
       return;
     }
-    if (await mutate({ action: 'reconcile', payload: { confirmed: true } }, 'reconcile')) {
-      if (mounted) reconcileDialog?.close();
+    const refreshAnniversary = anniversaryPending;
+    if (await mutate({ action: 'reconcile', payload: { confirmed: true } }, 'reconcile') && mounted) {
+      reconcileDialog?.close();
+      if (refreshAnniversary) showAnniversary();
     }
   }
 
@@ -456,6 +473,8 @@
       <div class="rail-brand" title="AutoBiubiu"><Icon name="arrow" size={25} /></div>
       <button type="button" class:current={page === 'activities'} aria-current={page === 'activities' ? 'page' : undefined}
         title="活动" onclick={() => { page = 'activities'; }}><Icon name="activity" size={22} /><span>活动</span></button>
+      <button type="button" class:current={page === 'anniversary'} aria-current={page === 'anniversary' ? 'page' : undefined}
+        title="周年庆" onclick={showAnniversary}><Icon name="game" size={22} /><span>周年庆</span></button>
       <button type="button" class:current={page === 'rewards'} aria-current={page === 'rewards' ? 'page' : undefined}
         title="我的奖励" onclick={() => { page = 'rewards'; }}><Icon name="gift" size={22} /><span>奖励</span></button>
       <button type="button" class:current={page === 'logs'} aria-current={page === 'logs' ? 'page' : undefined}
@@ -496,7 +515,7 @@
         </section>
       {/if}
 
-      {#if run?.status === 'completed' && run.membershipEarned}
+      {#if run?.status === 'completed' && run.membershipEarned && page !== 'anniversary' && !run.anniversary}
         <section class="banner completion-banner" role="status" aria-label="活动完成提示">
           <Icon name="check" size={20} />
           <div class="banner-copy"><strong>{run.membershipEarned}</strong></div>
@@ -522,7 +541,7 @@
           {/if}
           {#if run?.pending}
             <section class="pending" aria-labelledby="pending-title">
-              <Icon name="info" /><div><h2 id="pending-title">有一笔操作结果待核对</h2><p>请在官方活动页查看任务和“我的奖励”，核对后继续。</p></div>
+              <Icon name="info" /><div><h2 id="pending-title">有一笔操作结果待核对</h2><p>{pendingHelp}</p></div>
               <button type="button" class="secondary" disabled={editingLocked} onclick={showReconcile}>已核对，重新读取</button>
             </section>
           {/if}
@@ -594,8 +613,8 @@
 
           <aside class="execution-pane" aria-label="任务运行面板">
             <section class="run-panel" aria-labelledby="run-title" aria-busy={runBusy}>
-              <div class="section-heading"><h2>运行状态</h2><span class="run-state"><span class="status-dot" class:active={runBusy}></span>{run ? statusLabels[run.status] : '读取中'}</span></div>
-              <div class="timer"><span>已核对的加速时间</span><strong>{duration(run?.elapsed ?? 0)}</strong></div>
+              <div class="section-heading"><h2>运行状态</h2><span class="run-state"><span class="status-dot" class:active={runBusy}></span>{showActivityIdle ? statusLabels.idle : run ? statusLabels[run.status] : '读取中'}</span></div>
+              <div class="timer"><span>已核对的加速时间</span><strong>{duration(showActivityIdle ? 0 : run?.elapsed ?? 0)}</strong></div>
               <h3 id="run-title">{runTitle}</h3><p class="run-detail">{runDetail}</p>
               <dl class="plan-summary" aria-label="所选任务估算"><div><dt>已选活动</dt><dd>{selectedIds.length}<small> 项</small></dd></div><div><dt>游戏任务组</dt><dd>{selectedGroups.length}<small> 组</small></dd></div><div><dt>预计用时</dt><dd>{estimatedMinutes}<small> 分钟</small></dd></div></dl>
               <p class="estimate-note">缓存估算，不含结算缓冲与网络等待</p>
@@ -609,7 +628,7 @@
                 <button type="button" class="secondary full" disabled={editingLocked}
                   onclick={() => mutate({ action: 'stop-owned', payload: {} })}>{busyAction === 'stop-owned' ? '正在停止…' : '停止遗留加速'}</button>
               {/if}
-              <button type="button" class="danger full stop-button" disabled={!runBusy || run?.status === 'stopping' || stopBusy || utilityBusy === 'exit'}
+              <button type="button" class="danger full stop-button" disabled={stopDisabled}
                 onclick={stopTasks}><Icon name="stop" size={14} />{stopBusy || run?.status === 'stopping' ? '正在停止…' : '停止任务'}</button>
               {#if !connected}<p class="run-hint">首次连接可能重启客户端并弹出 Windows 确认，请先结束手头的加速。</p>{/if}
             </section>
@@ -619,6 +638,9 @@
             </section>
           </aside>
         </div>
+      {:else if page === 'anniversary'}
+        <Anniversary {snapshot} {now} {runBusy} {stopDisabled} {busyAction} locked={editingLocked}
+          onaction={mutate} onstop={stopTasks} />
       {:else if page === 'rewards' || page === 'logs'}
         <section class="records-page page-enter" aria-labelledby="page-title">
           <div class="records-toolbar"><span>{page === 'logs' ? `最近 ${logs.length} 条记录` : `共 ${rewards.length} 条奖励记录`}<span class="muted"> · 最新记录在前</span></span>
@@ -675,9 +697,9 @@
     </main>
   </div>
   <footer class="statusbar"><span class="statusbar-message" role="status"><span class="status-dot" class:active={runBusy}></span>
-    {#if snapshot?.operation || busyAction}正在{snapshot?.operation || ({ connect: '连接客户端', 'client-settings': '保存客户端设置', 'app-settings': '保存应用设置', membership: '刷新会员信息', scan: '刷新活动', search: '搜索游戏', import: '导入活动', mapping: '保存设置', start: '启动所选活动', open: '打开活动', reconcile: '重新读取', 'stop-owned': '停止遗留加速' } as Record<string, string>)[busyAction ?? ''] || '处理请求'}…{:else}{runTitle}{/if}</span>
-    {#if page !== 'activities' && runBusy}<button type="button" class="status-stop" disabled={stopBusy || run?.status === 'stopping' || utilityBusy === 'exit'} onclick={stopTasks}>停止任务</button>{/if}
-    <span class="statusbar-update">{snapshot?.updatedAt ? `更新于 ${formatTime(snapshot.updatedAt)}` : '尚未更新活动'}<span class="statusbar-zone"> · Asia/Shanghai</span></span>
+    {#if snapshot?.operation || busyAction}正在{snapshot?.operation || ({ connect: '连接客户端', 'client-settings': '保存客户端设置', 'app-settings': '保存应用设置', membership: '刷新会员信息', scan: '刷新活动', search: '搜索游戏', import: '导入活动', mapping: '保存设置', start: '启动所选活动', 'anniversary-start': '启动周年庆任务', 'anniversary-refresh': '刷新周年庆', open: '打开活动', reconcile: '重新读取', 'stop-owned': '停止遗留加速' } as Record<string, string>)[busyAction ?? ''] || '处理请求'}…{:else}{runTitle}{/if}</span>
+    {#if page !== 'activities' && page !== 'anniversary' && runBusy}<button type="button" class="status-stop" disabled={stopDisabled} onclick={stopTasks}>停止任务</button>{/if}
+    <span class="statusbar-update">{page === 'anniversary' ? '北京时间' : snapshot?.updatedAt ? `更新于 ${formatTime(snapshot.updatedAt)}` : '尚未更新活动'}<span class="statusbar-zone"> · Asia/Shanghai</span></span>
   </footer>
 </div>
 
@@ -734,9 +756,9 @@
 <dialog bind:this={reconcileDialog} aria-labelledby="reconcile-title" aria-describedby="reconcile-help">
   <button type="button" class="dialog-close" aria-label="关闭核对确认窗口" onclick={() => reconcileDialog?.close()}>×</button>
   <h2 id="reconcile-title">确认上次操作结果</h2>
-  <p id="reconcile-help" class="muted">先在官方活动页核对任务状态和“我的奖励”。确认后解除待核对标记并重新读取本机状态；下次开始仍会核对服务器进度。</p>
+  <p id="reconcile-help" class="muted">{pendingHelp}{anniversaryPending ? '确认后重新读取周年庆进度。' : '确认后解除待核对标记，下次开始仍会核对服务器进度。'}</p>
   {#if run?.pending}
-    <dl class="pending-details"><div><dt>操作</dt><dd>{run.pending.kind === 'claim' ? '领取机会' : run.pending.kind.startsWith('draw') ? '抽奖结果' : run.pending.kind}</dd></div>
+    <dl class="pending-details"><div><dt>操作</dt><dd>{anniversaryPending ? run.pending.taskName || '周年庆任务' : run.pending.kind === 'claim' ? '领取机会' : run.pending.kind.startsWith('draw') ? '抽奖结果' : run.pending.kind}</dd></div>
       <div><dt>活动</dt><dd>{pendingActivity?.name || run.pending.activityName || run.pending.activityId || '请查看执行日志'}</dd></div>
       <div><dt>开始时间</dt><dd>{formatTime(run.pending.startedAt)}</dd></div></dl>
   {/if}

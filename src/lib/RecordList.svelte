@@ -24,16 +24,21 @@
     {/if}
   {:else}
     {#if !rewards.length}
-      <div class="empty-state"><span class="empty-icon"><Icon name="gift" size={30} /></span><h3>奖励在路上</h3><p>完成抽奖后，奖品与返回详情会保存在本机。</p></div>
+      <div class="empty-state"><span class="empty-icon"><Icon name="gift" size={30} /></span><h3>奖励在路上</h3><p>获得奖励后，这里会显示奖品和领取时间。</p></div>
     {/if}
     {#each rewards as item}
+      {@const detail = item.detail ?? item.result}
       <article class="reward"><span class="reward-icon"><Icon name="gift" size={20} /></span><div>
         <h3>{item.prizeName || '抽奖结果已记录'}</h3>
         <p>{item.activityName || item.activityId || '活动'} · <time datetime={isoTime(item.time)}>{formatTime(item.time)}</time></p>
-        <details><summary>查看返回详情</summary>
-          {#if item.inventoryDetailId}<p>奖品记录编号：{item.inventoryDetailId}</p>{/if}
-          <pre>{prettyJson(item.detail ?? item.result)}</pre>
-        </details>
+        {#if detail != null}
+          <details><summary>查看返回详情</summary>
+            {#if item.inventoryDetailId != null}<p>奖品记录编号：{item.inventoryDetailId}</p>{/if}
+            <pre>{prettyJson(detail)}</pre>
+          </details>
+        {:else if item.inventoryDetailId != null}
+          <p>奖品记录编号：{item.inventoryDetailId}</p>
+        {/if}
       </div></article>
     {/each}
   {/if}
