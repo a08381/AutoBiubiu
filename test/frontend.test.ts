@@ -51,12 +51,14 @@ describe('周年庆任务', () => {
   const props = { snapshot, now, locked: false, busyAction: null, runBusy: false, stopDisabled: true,
     onaction: async () => true, onstop: () => {} };
 
-  it('显示北京时间掉宝日，抽奖完成时禁止重复抽取，心声和专线默认跳过', () => {
+  it('显示北京时间掉宝日，今日抽奖任务完成后仍可用完次数，心声和专线默认跳过', () => {
     const { body } = render(Anniversary, { props });
     expect(body).toContain('2026/12/19');
     expect(body).toContain('123,456');
     expect(body).toContain('剩余 2 次抽奖');
-    expect(body).toMatch(/type="checkbox"[^>]*disabled/);
+    expect(body).not.toMatch(/type="checkbox"[^>]*disabled/);
+    expect(body).toMatch(/type="checkbox"[^>]*checked/);
+    expect(body).toContain('用完全部可用抽奖次数');
     expect(body).toMatch(/id="anniversary-voice"[^>]*maxlength="50"/);
     expect(body).toContain('本轮不申请');
     expect(body).toContain('手动购买');
@@ -90,6 +92,10 @@ describe('周年庆任务', () => {
     const available = { ...activity, winter: { ...activity.winter, tasks: [{ ...daily, status: 2 }] } };
     expect(view(available)).toMatch(/class="primary"(?![^>]*disabled)[^>]*>/);
     expect(view(available)).not.toMatch(/type="checkbox"[^>]*disabled/);
+    expect(view(available)).toMatch(/type="checkbox"[^>]*checked/);
+    const tickets = { ...activity, tasks: [drawTask], winter: { ...activity.winter, lotteryTicket: 2, tasks: [] } };
+    expect(view(tickets)).toMatch(/type="checkbox"[^>]*checked/);
+    expect(view(tickets)).toMatch(/class="primary"(?![^>]*disabled)[^>]*>/);
     expect(view(available, activity.winter.endTime + 1)).toMatch(/class="primary"[^>]*disabled/);
     expect(view({ ...activity, tasks: [{ ...acceleration, status: 'DONE' }] })).toMatch(/class="primary"(?![^>]*disabled)[^>]*>/);
   });

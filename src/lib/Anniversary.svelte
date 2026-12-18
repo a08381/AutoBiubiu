@@ -17,7 +17,7 @@
   let { snapshot, now, locked, busyAction, runBusy, stopDisabled, onaction, onstop }: Props = $props();
   let voice = $state('');
   let championGameId = $state<number | null>(null);
-  let draw = $state(false);
+  let draw = $state(true);
   let confirmation = $state<HTMLDialogElement>();
 
   const run = $derived(snapshot?.run);
@@ -37,14 +37,14 @@
     if (task.type === 12) return task.status === 1 || task.status === 2;
     return task.type === 14 && (task.status === 2 || (task.status === 1 && (accelerated || canAccelerate)));
   }));
-  const canDraw = $derived(open && todo.has('winterSaleBuy') && Boolean(progress?.winter.lotteryTicket || winterClaim));
+  const canDraw = $derived(open && Boolean(progress?.winter.lotteryTicket || winterClaim));
   const canStart = $derived(open && !blocked && Boolean(feedback || champion || (canDraw && draw) || winterClaim
     || todo.has('growthStory') || todo.has('yearReview') || canAccelerate));
 
   function resetOptions(): void {
     voice = '';
     championGameId = null;
-    draw = false;
+    draw = true;
   }
 
   $effect(() => {
@@ -118,8 +118,8 @@
             </div>
           {/each}
           <label class="click-tasks"><input type="checkbox" checked={canDraw && draw} disabled={blocked || !canDraw}
-            onchange={(event) => { draw = event.currentTarget.checked; }} />本轮最多抽奖 1 次，今日已完成则跳过</label>
-          {#if open && todo.has('winterSaleBuy') && !canDraw}
+            onchange={(event) => { draw = event.currentTarget.checked; }} />用完全部可用抽奖次数</label>
+          {#if open && !canDraw}
             <p class="muted">暂无抽奖次数，本轮也没有可领取次数的任务。</p>
           {/if}
           {#if todo.has('anniversaryVoice')}

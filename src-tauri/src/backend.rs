@@ -724,7 +724,8 @@ impl Backend {
 
     pub async fn open_activity(&mut self, id: &str) -> Result<(), String> {
         self.entry(id)?;
-        self.open_url(&domain::public_url(id)).await
+        self.open_url(&domain::public_url(id), "AutoBiubiu 活动")
+            .await
     }
 
     pub async fn claim(&mut self, id: &str, task_id: &Value) -> Result<Value, ApiError> {
@@ -1148,11 +1149,11 @@ impl Backend {
         Ok(logged_in)
     }
 
-    async fn open_url(&mut self, url: &str) -> Result<(), String> {
+    async fn open_url(&mut self, url: &str, title: &str) -> Result<(), String> {
         let url = domain::public_url(&domain::activity_id(url)?);
         self.ipc(
             "open-webview",
-            json!({"url":url,"title":"AutoBiubiu 活动","width":1200,"height":700}),
+            json!({"url":url,"title":title,"width":1200,"height":700}),
         )
         .await?;
         Ok(())
@@ -1167,44 +1168,78 @@ impl Backend {
             return Err("请先在 biubiu 客户端登录".to_owned());
         }
         let mut page = official_page(&self.targets().await?, &id);
-        if page.is_none() {
-            self.open_url(&domain::public_url(&id)).await?;
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while page.is_none() && Instant::now() < deadline {
-                sleep(Duration::from_millis(500)).await;
-                page = official_page(&self.targets().await?, &id);
+        let opened = page.is_none();
+        let session = async {
+            if page.is_none() {
+                self.open_url(&domain::public_url(&id), "AutoBiubiu 连接活动").await?;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while page.is_none() && Instant::now() < deadline {
+                    sleep(Duration::from_millis(500)).await;
+                    page = official_page(&self.targets().await?, &id);
+                }
             }
-        }
-        let page = page.ok_or("官方活动页未打开")?;
-        let mut cdp = Cdp::connect(
-            text(&page["webSocketDebuggerUrl"]),
-            self.client_settings.debug_port,
-        )
-        .await?;
-        let mut ready = false;
-        timeout(Duration::from_secs(20), async {
-            for _ in 0..30 {
-                // Recheck the live origin; a target may navigate after /json/list.
-                ready = cdp.evaluate(&format!("location.origin==={}&&location.pathname==={}&&!!window.__INITIAL_STATE__?.userInfo", json!(ORIGIN), json!(ROUTE))).await? == true;
-                if ready { break; }
-                sleep(Duration::from_millis(500)).await;
-            }
-            Ok::<(), String>(())
-        }).await.map_err(|_| "活动页登录检查超时".to_owned())??;
-        if !ready {
-            return Err("活动页尚未登录，请在客户端重新打开活动".to_owned());
-        }
-        let user_agent = cdp.evaluate("navigator.userAgent").await?;
-        let cookies = cdp
-            .send(
-                "Network.getCookies",
-                json!({"urls":[format!("{ORIGIN}{ROUTE}")]}),
+            let page = page.ok_or("官方活动页未打开")?;
+            let mut cdp = Cdp::connect(
+                text(&page["webSocketDebuggerUrl"]),
+                self.client_settings.debug_port,
             )
             .await?;
-        self.session = Some(ActivitySession::new(
-            text(&user_agent),
-            &cookies["cookies"],
-        )?);
+            let mut ready = false;
+            timeout(Duration::from_secs(20), async {
+                for _ in 0..30 {
+                    // Recheck the live origin; a target may navigate after /json/list.
+                    ready = cdp.evaluate(&format!("location.origin==={}&&location.pathname==={}&&!!window.__INITIAL_STATE__?.userInfo", json!(ORIGIN), json!(ROUTE))).await? == true;
+                    if ready { break; }
+                    sleep(Duration::from_millis(500)).await;
+                }
+                Ok::<(), String>(())
+            }).await.map_err(|_| "活动页登录检查超时".to_owned())??;
+            if !ready {
+                return Err("活动页尚未登录，请在客户端重新打开活动".to_owned());
+            }
+            let user_agent = cdp.evaluate("navigator.userAgent").await?;
+            let cookies = cdp
+                .send(
+                    "Network.getCookies",
+                    json!({"urls":[format!("{ORIGIN}{ROUTE}")]}),
+                )
+                .await?;
+            ActivitySession::new(
+                text(&user_agent),
+                &cookies["cookies"],
+            )
+        }
+        .await;
+        // BrowserView 的关闭不会释放原生外壳及主窗口遮罩，必须关闭本次打开的外壳。
+        let closed = async {
+            if !opened {
+                return Ok(());
+            }
+            for frame in self
+                .targets()
+                .await?
+                .iter()
+                .filter(|target| text(&target["url"]).ends_with("/renderer/webview.html"))
+            {
+                let mut cdp = Cdp::connect(
+                    text(&frame["webSocketDebuggerUrl"]),
+                    self.client_settings.debug_port,
+                )
+                .await?;
+                if cdp
+                    .evaluate("document.body.innerText.trim()==='AutoBiubiu 连接活动'")
+                    .await?
+                    == true
+                {
+                    cdp.evaluate("window.windowManager.close()").await?;
+                }
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        let session = session?;
+        closed?;
+        self.session = Some(session);
         self.authenticated = true;
         self.connection = json!({"connected":true,"loggedIn":true});
         Ok(())

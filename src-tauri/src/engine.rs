@@ -2226,6 +2226,8 @@ mod tests {
             pages.push_back(page.clone());
             page["tasks"][1]["status"] = json!("DONE");
             page["winter"]["lotteryTicket"] = json!(1);
+            pages.push_back(page.clone());
+            page["winter"]["lotteryTicket"] = json!(0);
             pages.extend([page.clone(), page]);
         }
         let mut engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
@@ -2245,7 +2247,7 @@ mod tests {
             let run = &engine.snapshot().await["run"];
             assert_eq!(run["status"], "completed", "{run}");
             assert!(run["pending"].is_null() && run["ownedGameId"].is_null());
-            assert_eq!(run["results"].as_array().unwrap().len(), 1);
+            assert_eq!(run["results"].as_array().unwrap().len(), 2);
             assert_eq!(run["results"][0]["prizeName"], "冬促测试奖品");
             assert!(
                 run["durationHistory"][0]["accelerationSeconds"]
@@ -2261,10 +2263,87 @@ mod tests {
                 "stop",
                 "anniversaryV2.winterSale.task.claim",
                 "anniversaryV2.winterSale.draw",
+                "anniversaryV2.winterSale.draw",
                 "membership",
                 "membership"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn anniversary_uses_all_tickets_after_daily_task_is_done_unless_unselected() {
+        for (draw, tickets) in [(true, 3), (false, 3), (true, 0)] {
+            let root = tempfile::tempdir().unwrap();
+            let mock = Mock::new(3, 0);
+            let mut page = anniversary_page();
+            page["tasks"][0]["status"] = json!("DONE");
+            page["tasks"][1]["status"] = json!("DONE");
+            page["winter"]["tasks"][0]["status"] = json!(3);
+            page["winter"]["lotteryTicket"] = json!(tickets);
+            {
+                let mut data = mock.data.lock().unwrap();
+                data.anniversary_pages.push_back(page.clone());
+                for remaining in (0..tickets).rev() {
+                    page["winter"]["lotteryTicket"] = json!(remaining);
+                    data.anniversary_pages.push_back(page.clone());
+                }
+            }
+            let engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+            let options = AnniversaryOptions::parse(json!({"draw":draw})).unwrap();
+            assert!(engine.run_worker(Queue::Anniversary(options)).await);
+            let run = &engine.snapshot().await["run"];
+            let results = run["results"].as_array().unwrap();
+            assert_eq!(results.len(), if draw { tickets as usize } else { 0 });
+            assert!(run["pending"].is_null());
+            for (index, result) in results.iter().enumerate() {
+                assert_eq!(result["beforeTickets"], tickets - index as u64);
+                assert_eq!(result["prizeName"], "冬促测试奖品");
+            }
+            assert_eq!(
+                mock.events()
+                    .iter()
+                    .filter(|event| *event == "anniversaryV2.winterSale.draw")
+                    .count(),
+                results.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anniversary_stops_drawing_when_ticket_decrease_is_unconfirmed() {
+        for failure in ["unchanged", "refresh", "timeout"] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = Storage::new(root.path().to_owned()).unwrap();
+            let mock = Mock::new(3, 0);
+            let mut page = anniversary_page();
+            page["tasks"][0]["status"] = json!("DONE");
+            page["tasks"][1]["status"] = json!("DONE");
+            page["winter"]["tasks"][0]["status"] = json!(3);
+            page["winter"]["lotteryTicket"] = json!(3);
+            {
+                let mut data = mock.data.lock().unwrap();
+                data.anniversary_pages.push_back(page.clone());
+                if failure == "unchanged" {
+                    data.anniversary_pages.push_back(page);
+                }
+                if failure == "timeout" {
+                    data.claim_error = Some(ApiError::unknown("模拟超时"));
+                }
+            }
+            let engine = fixture(&mock, storage.clone()).await;
+            let options = AnniversaryOptions::parse(json!({"draw":true})).unwrap();
+            assert!(!engine.run_worker(Queue::Anniversary(options)).await);
+            let run = storage.read("run.json", Value::Null).await.unwrap();
+            assert_eq!(run["pending"]["beforeTickets"], 3);
+            assert_eq!(run["pending"]["taskId"], "winterSaleBuy");
+            assert!(run["results"].as_array().unwrap().is_empty());
+            let restored = fixture(&mock, storage).await;
+            assert!(restored
+                .dispatch("anniversary-start", json!({"draw":true}))
+                .await
+                .is_err());
+            assert_eq!(mock.events(), ["anniversaryV2.winterSale.draw"]);
+        }
     }
 
     #[tokio::test]

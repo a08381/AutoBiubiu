@@ -108,12 +108,7 @@ impl Engine {
                 .tasks
                 .iter()
                 .any(|task| task.task_id.as_ref() == Some(id) && task.status == 3),
-            Confirmation::Draw(before) => {
-                next.winter.lottery_ticket < before
-                    && next
-                        .task("winterSaleBuy")
-                        .is_some_and(|task| task.status == "DONE")
-            }
+            Confirmation::Draw(before) => next.winter.lottery_ticket < before,
         };
         if !confirmed {
             return Err(format!(
@@ -323,11 +318,8 @@ impl Engine {
         self.claim_winter_ticket(&mut progress, 12).await?;
         let skipped = self.winter_acceleration(&mut progress).await?;
         self.claim_winter_ticket(&mut progress, 14).await?;
-        if options.draw && progress.todo("winterSaleBuy").is_some() {
+        while options.draw && progress.winter.lottery_ticket > 0 {
             progress.check_dates()?;
-            if progress.winter.lottery_ticket == 0 {
-                return Err("冬促抽奖次数不足，请在客户端查看可领取的次数".into());
-            }
             progress = self
                 .submit_anniversary(
                     "冬促心愿抽奖",
