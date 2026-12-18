@@ -2336,13 +2336,35 @@ mod tests {
             let run = storage.read("run.json", Value::Null).await.unwrap();
             assert_eq!(run["pending"]["beforeTickets"], 3);
             assert_eq!(run["pending"]["taskId"], "winterSaleBuy");
-            assert!(run["results"].as_array().unwrap().is_empty());
+            assert_eq!(
+                run["results"].as_array().unwrap().len(),
+                usize::from(failure != "timeout")
+            );
+            if failure != "timeout" {
+                assert_eq!(run["results"][0]["prizeName"], "冬促测试奖品");
+                assert_eq!(run["durationHistory"][0]["membershipSeconds"], 0);
+            }
             let restored = fixture(&mock, storage).await;
             assert!(restored
                 .dispatch("anniversary-start", json!({"draw":true}))
                 .await
                 .is_err());
-            assert_eq!(mock.events(), ["anniversaryV2.winterSale.draw"]);
+            restored
+                .dispatch("reconcile", json!({"confirmed":true}))
+                .await
+                .unwrap();
+            let reconciled = restored.snapshot().await;
+            assert_eq!(reconciled["run"]["results"], run["results"]);
+            assert_eq!(reconciled["run"]["durationHistory"], run["durationHistory"]);
+            assert!(reconciled["run"]["pending"].is_null());
+            assert_eq!(
+                mock.events(),
+                if failure == "timeout" {
+                    vec!["anniversaryV2.winterSale.draw"]
+                } else {
+                    vec!["anniversaryV2.winterSale.draw", "membership"]
+                }
+            );
         }
     }
 

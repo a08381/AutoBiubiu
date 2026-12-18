@@ -20,7 +20,7 @@ async function fixture(t) {
   await mkdir(path.join(root, 'scripts'));
   await writeFile(path.join(root, 'package.json'), JSON.stringify({ version: '0.3.2' }));
   await writeFile(path.join(root, 'src-tauri/tauri.conf.json'), JSON.stringify({ productName: 'AutoBiubiu', version: '0.3.2' }));
-  await writeFile(path.join(release, 'autobiubiu.exe'), 'MZ-stale-build');
+  await writeFile(path.join(release, 'AutoBiubiu.exe'), 'MZ-stale-build');
   await writeFile(path.join(release, 'data/settings.json'), 'PRIVATE-FIXTURE-DO-NOT-PACK');
   await writeFile(archive, oldZip);
   await copyFile(realArchiver, path.join(root, 'scripts/package-portable.ps1'));
@@ -37,7 +37,7 @@ function runner({ onBuild, onArchive } = {}) {
       const target = options.env.CARGO_BUILD_TARGET ? path.basename(options.env.CARGO_BUILD_TARGET, '.json') : '';
       const release = path.join(options.env.CARGO_TARGET_DIR, target, 'release');
       await mkdir(release, { recursive: true });
-      await writeFile(path.join(release, 'autobiubiu.exe'), freshExe);
+      await writeFile(path.join(release, 'AutoBiubiu.exe'), freshExe);
       return;
     }
     assert.equal(command, 'powershell.exe');
@@ -95,13 +95,14 @@ test('npm dist produces portable ZIPs and preserves the NSIS command separately'
   assert.match(pkg.scripts.test, /test:packaging/);
 });
 
-test('keeps frontend, Tauri, Rust and lockfile application versions in sync', async () => {
+test('keeps application versions and the product executable name in sync', async () => {
   const readSource = relative => readFile(new URL(relative, import.meta.url), 'utf8');
   const pkg = JSON.parse(await readSource('../package.json'));
   const lock = JSON.parse(await readSource('../package-lock.json'));
   const config = JSON.parse(await readSource('../src-tauri/tauri.conf.json'));
   const cargo = await readSource('../src-tauri/Cargo.toml');
   const cargoLock = await readSource('../src-tauri/Cargo.lock');
+  assert.equal(config.mainBinaryName, config.productName);
   assert.equal(config.version, pkg.version);
   assert.equal(lock.version, pkg.version);
   assert.equal(lock.packages[''].version, pkg.version);
@@ -119,7 +120,7 @@ test('builds first, reproduces the single-EXE folder layout, and excludes local 
   assert.equal(calls[1].command, 'powershell.exe');
   assert.deepEqual(JSON.parse(await readFile(archive, 'utf8')), { entryName: 'AutoBiubiu/AutoBiubiu.exe', executable: freshExe.toString('utf8') });
   assert.equal(await readFile(path.join(release, 'data/settings.json'), 'utf8'), 'PRIVATE-FIXTURE-DO-NOT-PACK');
-  assert.deepEqual(await readFile(path.join(release, 'autobiubiu.exe')), freshExe);
+  assert.deepEqual(await readFile(path.join(release, 'AutoBiubiu.exe')), freshExe);
   await assertRemoved(intermediates);
   await noTemporaryFiles(release);
 });
@@ -129,7 +130,7 @@ test('npm pack cleans both Cargo profiles after success and keeps the release EX
   const intermediates = await createIntermediates(root);
   const { execute } = runner();
   await buildPack({ root, execute, env: {} });
-  assert.deepEqual(await readFile(path.join(release, 'autobiubiu.exe')), freshExe);
+  assert.deepEqual(await readFile(path.join(release, 'AutoBiubiu.exe')), freshExe);
   await assertRemoved(intermediates);
 });
 
@@ -173,7 +174,7 @@ test('a failed build never packs the existing EXE or overwrites the previous ZIP
 
 test('a missing build artifact does not overwrite the previous ZIP', async t => {
   const { root, archive } = await fixture(t);
-  const { execute } = runner({ onBuild: async (_args, { env }) => rm(path.join(env.CARGO_TARGET_DIR, 'release/autobiubiu.exe')) });
+  const { execute } = runner({ onBuild: async (_args, { env }) => rm(path.join(env.CARGO_TARGET_DIR, 'release/AutoBiubiu.exe')) });
   await assert.rejects(buildPortable(options(root, execute)), { code: 'ENOENT' });
   assert.deepEqual(await readFile(archive), oldZip);
 });

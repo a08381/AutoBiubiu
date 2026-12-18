@@ -98,6 +98,16 @@ impl Engine {
         self.change(|run| run["message"] = json!(format!("正在执行：{title}")))
             .await?;
         let response = self.mutation(operation, marker).await?;
+        if let Confirmation::Draw(before) = confirmation {
+            // 先保存服务端返回的奖品；补读失败仍保留 pending，不能重抽。
+            self.change(|run| {
+                run["results"].as_array_mut().unwrap().push(json!({
+                    "activityId":"anniversary", "activityName":"周年庆 · 冬促心愿",
+                    "time":now_ms(), "prizeName":prize_name(&response), "beforeTickets":before
+                }));
+            })
+            .await?;
+        }
         let next = self.anniversary_progress().await?;
         let confirmed = match confirmation {
             Confirmation::Task { code, .. } => {
@@ -115,7 +125,7 @@ impl Engine {
                 "{title} 的结果尚未确认，请在 biubiu 周年庆页面核对"
             ));
         }
-        // 只保存已确认的奖品名，年度回忆正文、心声内容与报名资料均不写入记录。
+        // 年度回忆正文、心声内容与报名资料均不写入记录。
         let reward = match &confirmation {
             Confirmation::Task {
                 code: "growthStory",
@@ -140,13 +150,13 @@ impl Engine {
             _ => None,
         };
         self.change(|run| {
-            if let Some((source, name)) = reward {
-                let mut record = json!({"activityId":"anniversary", "activityName":format!("周年庆 · {source}"),
-                    "time":now_ms(), "prizeName":name});
-                if let Confirmation::Draw(before) = confirmation {
-                    record["beforeTickets"] = json!(before);
-                }
-                run["results"].as_array_mut().unwrap().push(record);
+            if let Some((source, name)) =
+                reward.filter(|_| !matches!(confirmation, Confirmation::Draw(_)))
+            {
+                run["results"].as_array_mut().unwrap().push(json!({
+                    "activityId":"anniversary", "activityName":format!("周年庆 · {source}"),
+                    "time":now_ms(), "prizeName":name
+                }));
             }
             run["pending"] = Value::Null;
         })

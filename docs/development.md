@@ -44,7 +44,7 @@ npm run dist:nsis             # 构建 NSIS 安装包
 | `npm run test:packaging` | 便携包结构、版本、失败保护与 Windows ZIP 校验测试 |
 | `npm run test:release` | 版本检测、提交区间、描述生成及发布失败恢复测试 |
 | `npm run build` | 前端产物 `build\`，不是独立桌面应用 |
-| `npm run pack` | `src-tauri\target\release\autobiubiu.exe` |
+| `npm run pack` | `src-tauri\target\release\AutoBiubiu.exe` |
 | `npm run dist` | `src-tauri\target\release\AutoBiubiu_<version>_portable.zip` |
 | `npm run dist:nsis` | `src-tauri\target\release\bundle\nsis\` 下的安装包 |
 | `npm run build:icons` | 重新生成受版本控制的 PNG / ICO 图标 |
@@ -70,7 +70,7 @@ NSIS 安装范围为当前 Windows 用户，必要时下载 WebView2 bootstrappe
 ```powershell
 npm run test:desktop
 # 或指定另一个构建：
-node scripts\smoke-desktop.js C:\path\to\autobiubiu.exe
+node scripts\smoke-desktop.js C:\path\to\AutoBiubiu.exe
 ```
 
 [桌面冒烟测试](../scripts/smoke-desktop.js)使用显式 `--smoke-test` 隔离目录，检查真实 IPC、导航、主题、搜索、勾选、布局、设置保存、托盘、单实例和退出保存，同时验证关机横幅倒计时、跨页及刷新保留、取消失败提示与取消成功。关机状态与取消结果均为隔离夹具，不调用 `shutdown.exe`；不连接 biubiu，也不执行加速、领取或抽奖。报告与截图写入新建的 `data\tauri-smoke-*\`，不会提交到仓库。

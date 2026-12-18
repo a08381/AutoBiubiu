@@ -33,7 +33,7 @@ export async function buildPortable({ root = projectRoot, execute = run, env = p
   const releaseDir = path.join(targetDir, target, 'release');
   const buildEnv = { ...env, CARGO_TARGET_DIR: targetDir };
   await execute(process.execPath, [path.join(root, 'scripts/tauri.mjs'), 'build', '--no-bundle'], { cwd: root, env: buildEnv });
-  const executable = path.join(releaseDir, 'autobiubiu.exe');
+  const executable = path.join(releaseDir, `${productName}.exe`);
   if (!(await stat(executable)).isFile()) throw new Error(`构建未生成可执行文件：${executable}`);
 
   const archive = path.join(releaseDir, `${productName}_${version}_portable.zip`);

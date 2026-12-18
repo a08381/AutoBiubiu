@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const executable = path.resolve(process.argv[2] || path.join(root, 'src-tauri/target/release/autobiubiu.exe'));
+const executable = path.resolve(process.argv[2] || path.join(root, 'src-tauri/target/release/AutoBiubiu.exe'));
 await access(executable);
 await mkdir(path.join(root, 'data'), { recursive: true });
 const outputDir = await mkdtemp(path.join(root, 'data', 'tauri-smoke-'));

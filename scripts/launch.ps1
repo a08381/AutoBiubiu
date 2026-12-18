@@ -1,6 +1,6 @@
 ﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$release = Join-Path $root 'src-tauri\target\release\autobiubiu.exe'
+$release = Join-Path $root 'src-tauri\target\release\AutoBiubiu.exe'
 $debug = Join-Path $root 'src-tauri\target\debug\autobiubiu.exe'
 # 本地开发构建可能比发行版新，避免双击入口悄悄运行旧逻辑；时间相同优先发行版。
 $packaged = if (Test-Path -LiteralPath $release -PathType Leaf) { Get-Item -LiteralPath $release }

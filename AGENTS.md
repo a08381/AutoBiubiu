@@ -39,7 +39,7 @@ AutoBiubiu 是 Windows 10/11 上的 biubiu 活动助手。Svelte 5 + TypeScript 
 
 ```powershell
 node scripts/tauri.mjs build --debug --no-bundle
-node scripts/smoke-desktop.js src-tauri/target/debug/autobiubiu.exe
+node scripts/smoke-desktop.js src-tauri/target/debug/AutoBiubiu.exe
 ```
 
 冒烟测试使用隔离数据和真实桌面 IPC，模拟活动与关机状态，报告和截图位于 `data/tauri-smoke-*/`。`npm run test:desktop` 默认使用 release EXE。

@@ -123,7 +123,8 @@
       click('.anniversary-actions .primary');
       const dialog = await waitFor(() => document.querySelector('dialog[aria-labelledby="anniversary-confirm-title"][open]'));
       report.anniversary = !!dialog && dialog.textContent.includes('周年庆测试草稿') && dialog.textContent.includes('测试游戏')
-        && anniversary.querySelector('.click-tasks input').disabled && bounds.bottom <= innerHeight
+        && !anniversary.querySelector('.click-tasks input').disabled && anniversary.querySelector('.click-tasks input').checked
+        && bounds.bottom <= innerHeight
         && anniversary.querySelector('.records-content').scrollWidth <= anniversary.clientWidth + 1;
       dialog?.close();
     } else {
