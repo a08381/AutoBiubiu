@@ -1,0 +1,89 @@
+{
+  "connect": {
+    "type": "object", "properties": {}, "additionalProperties": false,
+    "valid": {}, "invalid": {"unexpected": true}
+  },
+  "membership": {
+    "type": "object", "properties": {}, "additionalProperties": false,
+    "valid": {}, "invalid": {"force": true}
+  },
+  "stop": {
+    "type": "object", "properties": {}, "additionalProperties": false,
+    "valid": {}, "invalid": {"force": true}
+  },
+  "stop-owned": {
+    "type": "object", "properties": {}, "additionalProperties": false,
+    "valid": {}, "invalid": {"gameId": 42}
+  },
+  "cancel-shutdown": {
+    "type": "object", "properties": {}, "additionalProperties": false,
+    "valid": {}, "invalid": {"force": true}
+  },
+  "anniversary-refresh": {
+    "type": "object", "properties": {}, "additionalProperties": false,
+    "valid": {}, "invalid": {"force": true}
+  },
+  "anniversary-start": {
+    "type": "object",
+    "properties": {"voice": {"type": "string"}, "championGameId": {"type": "integer", "minimum": 1}, "draw": {"type": "boolean"}},
+    "required": ["draw"], "additionalProperties": false,
+    "valid": {"voice": "周年测试", "championGameId": 42, "draw": true},
+    "invalid": {"draw": "true"}
+  },
+  "client-settings": {
+    "type": "object",
+    "properties": {"executablePath": {"type": "string", "minLength": 1}, "debugPort": {"type": "integer", "minimum": 1, "maximum": 65535}},
+    "required": ["executablePath", "debugPort"], "additionalProperties": false,
+    "valid": {"executablePath": "C:\\biubiu.exe", "debugPort": 9222},
+    "invalid": {"executablePath": "C:\\biubiu.exe", "debugPort": 0}
+  },
+  "release-owned": {
+    "type": "object",
+    "properties": {"gameId": {"type": "integer", "minimum": 1}, "confirmed": {"const": true}},
+    "required": ["gameId", "confirmed"], "additionalProperties": false,
+    "valid": {"gameId": 42, "confirmed": true},
+    "invalid": {"gameId": 42, "confirmed": false}
+  },
+  "app-settings": {
+    "type": "object",
+    "properties": {"shutdownAfterCompletion": {"type": "boolean"}, "closeBehavior": {"enum": ["background", "exit"]}},
+    "required": ["shutdownAfterCompletion", "closeBehavior"], "additionalProperties": false,
+    "valid": {"shutdownAfterCompletion": false, "closeBehavior": "background"},
+    "invalid": {"shutdownAfterCompletion": "false", "closeBehavior": "background"}
+  },
+  "scan": {
+    "type": "object", "properties": {"publicOnly": {"type": "boolean"}}, "additionalProperties": false,
+    "valid": {"publicOnly": true}, "invalid": {"publicOnly": 1}
+  },
+  "import": {
+    "type": "object", "properties": {"url": {"type": "string", "minLength": 1}}, "required": ["url"], "additionalProperties": false,
+    "valid": {"url": "https://www.biubiu001.com/activity/activityTemplate?activityUuid=a"},
+    "invalid": {"url": 42}
+  },
+  "search": {
+    "type": "object", "properties": {"keyword": {"type": "string", "minLength": 1}, "platformId": {"enum": [6, 7, 8, 9, 10]}},
+    "required": ["keyword"], "additionalProperties": false,
+    "valid": {"keyword": "游戏", "platformId": 6},
+    "invalid": {"keyword": "游戏", "platformId": "6"}
+  },
+  "mapping": {
+    "type": "object", "properties": {"key": {"type": "string", "minLength": 1}, "gameId": {"type": "integer", "minimum": 1}, "areaId": {"type": ["integer", "null"], "minimum": 1}, "seconds": {"type": "number", "minimum": 1, "maximum": 86400}},
+    "required": ["key", "gameId", "areaId", "seconds"], "additionalProperties": false,
+    "valid": {"key": "a:1", "gameId": 42, "areaId": null, "seconds": 60},
+    "invalid": {"key": "a:1", "gameId": 42, "areaId": null, "seconds": 0}
+  },
+  "start": {
+    "type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 500}, "autoClickTasks": {"type": "boolean"}},
+    "required": ["ids", "autoClickTasks"], "additionalProperties": false,
+    "valid": {"ids": ["a"], "autoClickTasks": false},
+    "invalid": {"ids": "a", "autoClickTasks": false}
+  },
+  "open": {
+    "type": "object", "properties": {"id": {"type": "string", "minLength": 1}}, "required": ["id"], "additionalProperties": false,
+    "valid": {"id": "a"}, "invalid": {"id": 1}
+  },
+  "reconcile": {
+    "type": "object", "properties": {"confirmed": {"const": true}}, "required": ["confirmed"], "additionalProperties": false,
+    "valid": {"confirmed": true}, "invalid": {"confirmed": false}
+  }
+}

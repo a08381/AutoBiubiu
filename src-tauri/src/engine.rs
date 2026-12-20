@@ -29,6 +29,136 @@ use anniversary::AnniversaryOptions;
 
 const STOPPED: &str = "用户停止运行";
 
+fn ipc_contract() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        serde_json::from_str(include_str!("../ipc-contract.json"))
+            .expect("IPC contract must be valid JSON")
+    })
+}
+
+fn contract_type_matches(value: &Value, expected: &Value) -> bool {
+    let matches = |kind: &str| match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "null" => value.is_null(),
+        _ => false,
+    };
+    expected.as_str().is_some_and(matches)
+        || expected
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str().is_some_and(matches)))
+}
+
+fn contract_valid(value: &Value, schema: &Value) -> bool {
+    if schema
+        .get("type")
+        .is_some_and(|kind| !contract_type_matches(value, kind))
+    {
+        return false;
+    }
+    if schema
+        .get("const")
+        .is_some_and(|expected| value != expected)
+    {
+        return false;
+    }
+    if schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|values| !values.contains(value))
+    {
+        return false;
+    }
+    if schema
+        .get("minimum")
+        .and_then(Value::as_f64)
+        .is_some_and(|minimum| value.as_f64().is_some_and(|number| number < minimum))
+        || schema
+            .get("maximum")
+            .and_then(Value::as_f64)
+            .is_some_and(|maximum| value.as_f64().is_some_and(|number| number > maximum))
+        || schema
+            .get("minLength")
+            .and_then(Value::as_u64)
+            .is_some_and(|minimum| {
+                value
+                    .as_str()
+                    .is_some_and(|text| text.chars().count() < minimum as usize)
+            })
+        || schema
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|minimum| {
+                value
+                    .as_array()
+                    .is_some_and(|items| items.len() < minimum as usize)
+            })
+        || schema
+            .get("maxItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|maximum| {
+                value
+                    .as_array()
+                    .is_some_and(|items| items.len() > maximum as usize)
+            })
+    {
+        return false;
+    }
+    if let Some(object) = value.as_object() {
+        if schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|required| {
+                required
+                    .iter()
+                    .any(|key| key.as_str().is_some_and(|key| !object.contains_key(key)))
+            })
+        {
+            return false;
+        }
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            if schema.get("additionalProperties") == Some(&Value::Bool(false))
+                && object.keys().any(|key| !properties.contains_key(key))
+            {
+                return false;
+            }
+            if object.iter().any(|(key, value)| {
+                properties
+                    .get(key)
+                    .is_some_and(|property| !contract_valid(value, property))
+            }) {
+                return false;
+            }
+        }
+    }
+    if let (Some(items), Some(item_schema)) = (value.as_array(), schema.get("items")) {
+        if items.iter().any(|item| !contract_valid(item, item_schema)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_dispatch_contract(action: &str, payload: &Value) -> Result<(), String> {
+    if !crate::ipc::ENGINE_ACTIONS.contains(&action)
+        && !crate::ipc::SERVICE_ACTIONS.contains(&action)
+    {
+        return Err("操作不存在".to_owned());
+    }
+    let schema = ipc_contract()
+        .get(action)
+        .ok_or_else(|| "操作不存在".to_owned())?;
+    if !contract_valid(payload, schema) {
+        return Err("请求参数不符合 IPC 操作约定".to_owned());
+    }
+    Ok(())
+}
+
 struct RunStart {
     time: i64,
     expires_at: Option<i64>,
@@ -97,22 +227,22 @@ impl Service for Backend {
     }
     async fn action(&mut self, action: &str, payload: &Value) -> Result<Value, String> {
         match action {
-            "connect" => self.connect().await,
-            "anniversary-refresh" => {
+            crate::ipc::CONNECT => self.connect().await,
+            crate::ipc::ANNIVERSARY_REFRESH => {
                 self.refresh_anniversary().await?;
                 Ok(json!({"ok":true}))
             }
-            "membership" => self.refresh_membership().await,
-            "client-settings" => self.save_client_settings(payload).await,
-            "scan" => {
+            crate::ipc::MEMBERSHIP => self.refresh_membership().await,
+            crate::ipc::CLIENT_SETTINGS => self.save_client_settings(payload).await,
+            crate::ipc::SCAN => {
                 self.scan(payload["publicOnly"].as_bool().unwrap_or(false))
                     .await
             }
-            "import" => {
+            crate::ipc::IMPORT => {
                 self.add_url(text(payload, "url")?).await?;
                 Ok(json!({"ok":true}))
             }
-            "search" => {
+            crate::ipc::SEARCH => {
                 let platform = payload
                     .get("platformId")
                     .filter(|value| !value.is_null())
@@ -123,11 +253,11 @@ impl Service for Backend {
                     self.search(text(payload, "keyword")?, platform).await?
                 ))
             }
-            "mapping" => {
+            crate::ipc::MAPPING => {
                 self.set_mapping(payload).await?;
                 Ok(json!({"ok":true}))
             }
-            "open" => {
+            crate::ipc::OPEN => {
                 self.open_activity(text(payload, "id")?).await?;
                 Ok(json!({"ok":true}))
             }
@@ -361,7 +491,8 @@ impl Engine {
         if !payload.is_object() || payload.to_string().len() > 100_000 {
             return Err("请求内容无效或过大".to_owned());
         }
-        if action == "stop" {
+        validate_dispatch_contract(action, &payload)?;
+        if action == crate::ipc::STOP {
             self.stop().await?;
             return Ok(json!({"ok":true}));
         }
@@ -372,7 +503,7 @@ impl Engine {
             .gate
             .try_lock()
             .map_err(|_| "正在处理请求，请稍候".to_owned())?;
-        if action == "app-settings" {
+        if action == crate::ipc::APP_SETTINGS {
             let settings: AppSettings =
                 serde_json::from_value(payload).map_err(|_| "应用设置格式无效".to_owned())?;
             self.storage
@@ -381,7 +512,7 @@ impl Engine {
             *self.app_settings.lock().unwrap() = settings;
             return Ok(json!({"ok":true}));
         }
-        if action == "cancel-shutdown" {
+        if action == crate::ipc::CANCEL_SHUTDOWN {
             if self.pending_shutdown().is_some() {
                 self.shutdown_command(&["/a"]).await?;
                 *self.shutdown_at.lock().unwrap() = None;
@@ -394,11 +525,11 @@ impl Engine {
         *self.operation.lock().unwrap() = Some(action.to_owned());
         let _operation = Operation(&self.operation);
         match action {
-            "start" | "anniversary-start" => {
+            crate::ipc::START | crate::ipc::ANNIVERSARY_START => {
                 if self.pending_shutdown().is_some() {
                     return Err("请先取消自动关机，再启动任务".to_owned());
                 }
-                let anniversary = action == "anniversary-start";
+                let anniversary = action == crate::ipc::ANNIVERSARY_START;
                 let auto_click = !anniversary && payload["autoClickTasks"] == true;
                 let queue = if anniversary {
                     Queue::Anniversary(AnniversaryOptions::parse(payload)?)
@@ -507,7 +638,7 @@ impl Engine {
                 }));
                 Ok(json!({"ok":true}))
             }
-            "reconcile" => {
+            crate::ipc::RECONCILE => {
                 if payload["confirmed"] != true {
                     return Err("请先在官方页面核对操作结果".to_owned());
                 }
@@ -516,14 +647,14 @@ impl Engine {
                     .await?;
                 Ok(json!({"ok":true}))
             }
-            "stop-owned" => {
+            crate::ipc::STOP_OWNED => {
                 if self.run.lock().await["ownedGameId"].is_null() {
                     return Err("没有记录到由工具启动的加速".to_owned());
                 }
                 self.stop_owned().await?;
                 Ok(json!({"ok":true}))
             }
-            "release-owned" => {
+            crate::ipc::RELEASE_OWNED => {
                 if payload["confirmed"] != true {
                     return Err("请先确认已在客户端停止加速".into());
                 }
@@ -547,18 +678,18 @@ impl Engine {
                 Ok(json!({"ok":true}))
             }
             _ => {
-                if action == "client-settings" {
+                if action == crate::ipc::CLIENT_SETTINGS {
                     let run = self.run.lock().await;
                     if !run["pending"].is_null() || !run["ownedGameId"].is_null() {
                         return Err("请先核对待确认记录并停止遗留加速，再修改客户端设置".into());
                     }
                 }
-                if action == "connect" {
+                if action == crate::ipc::CONNECT {
                     self.log("开始连接 biubiu 客户端", "info").await?;
                 }
                 let mut service = self.service.lock().await;
                 let result = service.action(action, &payload).await;
-                if action == "client-settings" && result.is_ok() {
+                if action == crate::ipc::CLIENT_SETTINGS && result.is_ok() {
                     let port = service.snapshot()["clientSettings"]["debugPort"]
                         .as_u64()
                         .and_then(|p| u16::try_from(p).ok())
@@ -569,7 +700,7 @@ impl Engine {
                 }
                 self.publish(service.as_ref());
                 drop(service);
-                if action == "connect" {
+                if action == crate::ipc::CONNECT {
                     let (message, level) = match &result {
                         Ok(_) => ("biubiu 客户端连接成功".to_owned(), "info"),
                         Err(error) => (format!("连接 biubiu 客户端失败：{error}"), "error"),
@@ -1786,6 +1917,31 @@ fn restore_run(saved: Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipc_contract_matches_rust_actions_and_payload_examples() {
+        let actions: HashSet<_> = crate::ipc::ENGINE_ACTIONS
+            .iter()
+            .chain(crate::ipc::SERVICE_ACTIONS)
+            .copied()
+            .collect();
+        let contract = ipc_contract().as_object().unwrap();
+        assert_eq!(
+            actions.len(),
+            crate::ipc::ENGINE_ACTIONS.len() + crate::ipc::SERVICE_ACTIONS.len()
+        );
+        assert_eq!(actions, contract.keys().map(String::as_str).collect());
+        for (action, schema) in contract {
+            assert!(
+                contract_valid(&schema["valid"], schema),
+                "valid payload rejected for {action}"
+            );
+            assert!(
+                !contract_valid(&schema["invalid"], schema),
+                "invalid payload accepted for {action}"
+            );
+        }
+    }
 
     #[test]
     fn completion_message_reports_only_confirmed_membership_extension() {
@@ -3119,7 +3275,10 @@ mod tests {
             assert_eq!(snapshot["run"]["logs"], saved["logs"]);
             assert_eq!(snapshot["run"]["results"], saved["results"]);
             assert!(engine
-                .dispatch("start", json!({"ids":["a"]}))
+                .dispatch(
+                    crate::ipc::START,
+                    json!({"ids":["a"],"autoClickTasks":false}),
+                )
                 .await
                 .unwrap_err()
                 .contains("待核对"));
@@ -3308,7 +3467,10 @@ mod tests {
         );
         let _lease = Lease::acquire(port).unwrap();
         let error = engine
-            .dispatch("start", json!({"ids":["a"]}))
+            .dispatch(
+                crate::ipc::START,
+                json!({"ids":["a"],"autoClickTasks":false}),
+            )
             .await
             .unwrap_err();
         assert!(error.contains("另一份 AutoBiubiu"), "{error}");
@@ -3497,7 +3659,10 @@ mod tests {
             .unwrap();
         assert_eq!(restored.snapshot().await["run"]["pending"]["kind"], "claim");
         assert!(restored
-            .dispatch("start", json!({"ids":["a"]}))
+            .dispatch(
+                crate::ipc::START,
+                json!({"ids":["a"],"autoClickTasks":false}),
+            )
             .await
             .is_err());
         assert!(!mock.events().iter().any(|e| e == "draw"));
@@ -3530,7 +3695,10 @@ mod tests {
         assert_eq!(saved["results"].as_array().unwrap().len(), 1);
         assert_eq!(saved["results"][0]["result"]["rightsName"], "测试奖品");
         assert!(engine
-            .dispatch("start", json!({"ids":["a"]}))
+            .dispatch(
+                crate::ipc::START,
+                json!({"ids":["a"],"autoClickTasks":false}),
+            )
             .await
             .is_err());
         assert_eq!(mock.events().iter().filter(|e| *e == "draw").count(), 1);
@@ -3602,10 +3770,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(15_100)).await;
         mock.claim_release.notify_one();
         assert!(worker.await.unwrap());
-        assert!(engine.snapshot().await["run"]["acceleratedSecondsTotal"]
-            .as_f64()
-            .unwrap()
-            > 15.0);
+        assert!(
+            engine.snapshot().await["run"]["acceleratedSecondsTotal"]
+                .as_f64()
+                .unwrap()
+                > 15.0
+        );
     }
 
     #[tokio::test]
@@ -3740,7 +3910,10 @@ mod tests {
                 .await
                 .unwrap();
             engine
-                .dispatch("start", json!({"ids":["a"]}))
+                .dispatch(
+                    crate::ipc::START,
+                    json!({"ids":["a"],"autoClickTasks":false}),
+                )
                 .await
                 .unwrap();
             engine.worker.lock().await.take().unwrap().await.unwrap();
@@ -3753,7 +3926,14 @@ mod tests {
             for action in ["start", "anniversary-start"] {
                 assert_eq!(
                     engine
-                        .dispatch(action, json!({"ids":["a"]}))
+                        .dispatch(
+                            action,
+                            if action == crate::ipc::START {
+                                json!({"ids":["a"],"autoClickTasks":false})
+                            } else {
+                                json!({"draw":false})
+                            },
+                        )
                         .await
                         .unwrap_err(),
                     "请先取消自动关机，再启动任务"
@@ -3797,7 +3977,7 @@ mod tests {
         engine
             .port
             .store(port.local_addr().unwrap().port(), Ordering::SeqCst);
-        let payload = json!({"ids":["a"]});
+        let payload = json!({"ids":["a"],"autoClickTasks":false});
         engine.dispatch("start", payload.clone()).await.unwrap();
         engine.worker.lock().await.take().unwrap().await.unwrap();
         assert!(!engine.busy.load(Ordering::SeqCst));

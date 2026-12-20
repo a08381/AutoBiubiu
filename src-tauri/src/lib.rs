@@ -4,6 +4,7 @@ mod client_settings;
 mod domain;
 mod engine;
 mod entitlement;
+mod ipc;
 mod lease;
 mod membership;
 mod smoke;
@@ -99,7 +100,7 @@ async fn dispatch(
         }
         if !matches!(
             action.as_str(),
-            "client-settings" | "app-settings" | "release-owned"
+            "client-settings" | "app-settings" | "release-owned" | "start"
         ) {
             return Err("冒烟测试模式不执行客户端操作".to_owned());
         }
@@ -391,7 +392,11 @@ fn initialize(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         running_data_directory()?
     };
     // 已有界面设置优先；环境变量仅作为首次配置的端口默认值。
-    let port = if data_dir.join("settings.json").is_file() {
+    let port = if smoke.enabled() {
+        std::net::TcpListener::bind(("127.0.0.1", 0))?
+            .local_addr()?
+            .port()
+    } else if data_dir.join("settings.json").is_file() {
         9222
     } else {
         debug_port()?
@@ -407,9 +412,15 @@ fn initialize(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let settings =
             client_settings::ClientSettings::load(&storage, port, !smoke.enabled()).await?;
         let port = settings.debug_port;
-        let backend =
-            backend::Backend::new(storage.clone(), port, settings.executable_path.into()).await?;
-        let engine = Engine::new(Box::new(backend), storage, port).await?;
+        let service: Box<dyn engine::Service> = if smoke.enabled() {
+            smoke::service(storage.clone(), settings.clone())
+        } else {
+            Box::new(
+                backend::Backend::new(storage.clone(), port, settings.executable_path.into())
+                    .await?,
+            )
+        };
+        let engine = Engine::new(service, storage, port).await?;
         if smoke.enabled() {
             // 恢复完毕后才写入模拟记录，避免测试中断退出时尝试停止真实游戏。
             engine

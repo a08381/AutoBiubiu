@@ -1288,7 +1288,10 @@ impl Backend {
                     == true
                 {
                     if let Err(error) = cdp.evaluate("window.windowManager.close()").await {
-                        if !matches!(error.as_str(), "biubiu 连接已断开" | "biubiu 调试连接读取失败") {
+                        if !matches!(
+                            error.as_str(),
+                            "biubiu 连接已断开" | "biubiu 调试连接读取失败"
+                        ) {
                             return Err(error);
                         }
                     }
@@ -3148,11 +3151,25 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             for (path, status, response_body) in [
-                ("/draw", "200 OK", br#"{"state":{"code":200},"data":{"ok":true}}"#.to_vec()),
-                ("/draw", "200 OK", r#"{"state":{"code":403,"msg":"拒绝"}}"#.as_bytes().to_vec()),
+                (
+                    "/draw",
+                    "200 OK",
+                    br#"{"state":{"code":200},"data":{"ok":true}}"#.to_vec(),
+                ),
+                (
+                    "/draw",
+                    "200 OK",
+                    r#"{"state":{"code":403,"msg":"拒绝"}}"#.as_bytes().to_vec(),
+                ),
                 ("/draw", "503 Service Unavailable", Vec::new()),
                 ("/draw", "200 OK", b"not-json".to_vec()),
-                ("/getActiveAwardDetail", "200 OK", r#"{"state":{"code":200},"data":{"rightsName":"会员1小时","grantStatus":1}}"#.as_bytes().to_vec()),
+                (
+                    "/getActiveAwardDetail",
+                    "200 OK",
+                    r#"{"state":{"code":200},"data":{"rightsName":"会员1小时","grantStatus":1}}"#
+                        .as_bytes()
+                        .to_vec(),
+                ),
             ] {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
@@ -3177,9 +3194,9 @@ mod tests {
                 let mut request_body = vec![0; content_length];
                 socket.read_exact(&mut request_body).await.unwrap();
                 let mut socket = socket.into_inner();
-                assert!(request.starts_with(&format!(
-                    "POST /activity/activityTemplate{path} HTTP/1.1"
-                )));
+                assert!(
+                    request.starts_with(&format!("POST /activity/activityTemplate{path} HTTP/1.1"))
+                );
                 let request = request.to_ascii_lowercase();
                 assert!(request.contains("cookie:"));
                 assert!(request.contains("session=good"));
@@ -3277,15 +3294,22 @@ mod tests {
                 if request.starts_with("GET /json/list") {
                     http_requests += 1;
                     let targets = match http_requests {
-                        1 => json!([{"type":"page","url":"http://127.0.0.1/renderer/index.html","webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/renderer")}]),
-                        2 => json!([{"type":"page","url":domain::public_url("a"),"webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/activity")}]),
-                        3 => json!([{"type":"page","url":"http://127.0.0.1/renderer/webview.html","webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/webview")}]),
+                        1 => {
+                            json!([{"type":"page","url":"http://127.0.0.1/renderer/index.html","webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/renderer")}])
+                        }
+                        2 => {
+                            json!([{"type":"page","url":domain::public_url("a"),"webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/activity")}])
+                        }
+                        3 => {
+                            json!([{"type":"page","url":"http://127.0.0.1/renderer/webview.html","webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/webview")}])
+                        }
                         _ => json!([]),
                     };
                     let body = targets.to_string();
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(), body
+                        body.len(),
+                        body
                     );
                     let mut socket = socket;
                     socket.write_all(response.as_bytes()).await.unwrap();
@@ -3297,10 +3321,8 @@ mod tests {
                 tokio::spawn(async move {
                     let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
                     while let Some(frame) = ws.next().await {
-                        let request: Value = serde_json::from_str(
-                            &frame.unwrap().into_text().unwrap(),
-                        )
-                        .unwrap();
+                        let request: Value =
+                            serde_json::from_str(&frame.unwrap().into_text().unwrap()).unwrap();
                         let method = request["method"].as_str().unwrap_or("");
                         let expression = request["params"]["expression"].as_str().unwrap_or("");
                         if connection == 3 && expression.contains("window.windowManager.close") {
@@ -3342,13 +3364,9 @@ mod tests {
         });
         let root = tempfile::tempdir().unwrap();
         let storage = Storage::new(root.path().to_owned()).unwrap();
-        let mut backend = Backend::new(
-            storage,
-            port,
-            root.path().join("unused.exe"),
-        )
-        .await
-        .unwrap();
+        let mut backend = Backend::new(storage, port, root.path().join("unused.exe"))
+            .await
+            .unwrap();
         backend.cdp = Some(Arc::new(Mutex::new(
             Cdp::connect(
                 &format!("ws://127.0.0.1:{port}/devtools/page/renderer"),
@@ -3358,7 +3376,10 @@ mod tests {
             .unwrap(),
         )));
         backend.connection = json!({"connected":true,"loggedIn":true});
-        backend.obtain_session(&domain::public_url("a")).await.unwrap();
+        backend
+            .obtain_session(&domain::public_url("a"))
+            .await
+            .unwrap();
         assert!(backend.authenticated);
         assert!(backend.session.is_some());
         server.abort();

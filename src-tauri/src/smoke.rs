@@ -1,6 +1,16 @@
-use crate::Desktop;
+use crate::{
+    backend::{AccelerationMonitor, AnniversaryProgress, ApiError},
+    client_settings::ClientSettings,
+    domain,
+    engine::Service,
+    entitlement::FreeAccess,
+    storage::Storage,
+    Desktop,
+};
+use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -9,6 +19,169 @@ use std::{
     time::Duration,
 };
 use tauri::{Manager, State};
+
+pub(crate) fn service(storage: Storage, client_settings: ClientSettings) -> Box<dyn Service> {
+    Box::new(SmokeService {
+        storage,
+        client_settings,
+        authenticated: false,
+        owned_game_id: None,
+        claims: 0,
+        draws: 0,
+        activity: json!({
+            "id":"smoke-activity","name":"桌面冒烟任务",
+            "url":domain::public_url("smoke-activity"),
+            "startTime":domain::now_ms()-60_000,"endTime":domain::now_ms()+3_600_000,
+            "tickets":0,"tasks":[{"id":1,"type":7,"title":"加速「冒烟游戏」1 分钟",
+                "status":2,"finishCount":0,"supported":true,"seconds":60,"platformId":6}]
+        }),
+        mappings: json!({
+            "smoke-activity:1":{"gameId":42,"gameName":"冒烟游戏","platformId":6,"seconds":60,"manual":true}
+        }),
+    })
+}
+
+struct SmokeService {
+    storage: Storage,
+    client_settings: ClientSettings,
+    authenticated: bool,
+    owned_game_id: Option<i64>,
+    claims: usize,
+    draws: usize,
+    activity: Value,
+    mappings: Value,
+}
+
+#[async_trait]
+impl Service for SmokeService {
+    fn snapshot(&self) -> Value {
+        json!({
+            "activities":[self.activity],"mappings":self.mappings,
+            "authenticated":self.authenticated,
+            "connection":{"connected":self.authenticated,"loggedIn":self.authenticated},
+            "membership":{"expiresAt":domain::now_ms()+30*86_400_000_i64,"kind":"full","checkedAt":domain::now_ms()},
+            "clientSettings":self.client_settings,"anniversary":Value::Null,
+            "smokeBusiness":{"claims":self.claims,"draws":self.draws}
+        })
+    }
+
+    async fn action(&mut self, action: &str, payload: &Value) -> Result<Value, String> {
+        match action {
+            crate::ipc::CONNECT => {
+                self.authenticated = true;
+                Ok(json!({"ok":true}))
+            }
+            crate::ipc::ANNIVERSARY_REFRESH => Err("冒烟服务不模拟周年庆客户端".into()),
+            crate::ipc::MEMBERSHIP => Ok(self.snapshot()["membership"].clone()),
+            crate::ipc::CLIENT_SETTINGS => {
+                if self.owned_game_id.is_some() {
+                    return Err("请先停止工具遗留的加速，再修改客户端设置".into());
+                }
+                self.client_settings = ClientSettings::from_input(payload)?;
+                self.storage
+                    .write("settings.json", &json!(self.client_settings))
+                    .await?;
+                Ok(json!({"ok":true}))
+            }
+            crate::ipc::SCAN if payload["publicOnly"] == true => Ok(json!([self.activity.clone()])),
+            crate::ipc::SCAN => Err("冒烟服务不连接真实客户端".into()),
+            crate::ipc::IMPORT => Err("冒烟服务不请求活动网络".into()),
+            crate::ipc::SEARCH => Ok(json!([])),
+            crate::ipc::MAPPING => Ok(json!({"ok":true})),
+            crate::ipc::OPEN => Ok(json!({"ok":true})),
+            _ => Err("冒烟服务不支持此操作".into()),
+        }
+    }
+
+    async fn connect_session(&mut self, _id: &str) -> Result<(), String> {
+        self.authenticated = true;
+        Ok(())
+    }
+
+    async fn refresh(&mut self, id: &str) -> Result<Value, String> {
+        if self.activity["id"] != id {
+            return Err("冒烟活动不存在".into());
+        }
+        Ok(self.activity.clone())
+    }
+
+    async fn refresh_anniversary(&mut self) -> Result<AnniversaryProgress, String> {
+        Err("冒烟服务不模拟周年庆客户端".into())
+    }
+
+    async fn status(&mut self) -> Result<Value, String> {
+        Ok(json!({"active":false}))
+    }
+
+    async fn refresh_membership(&mut self) -> Result<Value, String> {
+        Ok(self.snapshot()["membership"].clone())
+    }
+
+    async fn free_catalog(&mut self) -> Result<HashSet<i64>, String> {
+        Ok(HashSet::new())
+    }
+
+    async fn free_access(
+        &mut self,
+        _id: i64,
+        _platform: i64,
+        _in_free_catalog: bool,
+    ) -> Result<FreeAccess, String> {
+        Ok(FreeAccess::Unconfirmed)
+    }
+
+    async fn start_game(
+        &mut self,
+        _id: i64,
+        _area: Option<i64>,
+        _platform: i64,
+    ) -> Result<(Value, std::sync::Arc<dyn AccelerationMonitor>), String> {
+        Err("冒烟业务流程只执行已达标任务，不启动客户端".into())
+    }
+
+    async fn stop_game(&mut self, id: i64) -> Result<(), String> {
+        if self.owned_game_id == Some(id) {
+            self.owned_game_id = None;
+        }
+        Ok(())
+    }
+
+    fn set_owned_game(&mut self, id: Option<i64>) {
+        self.owned_game_id = id;
+    }
+
+    async fn claim(&mut self, id: &str, task: &Value) -> Result<Value, ApiError> {
+        if self.activity["id"] != id {
+            return Err(ApiError::known("冒烟活动不存在"));
+        }
+        let current = self.activity["tasks"]
+            .as_array_mut()
+            .and_then(|tasks| tasks.iter_mut().find(|item| item["id"] == *task))
+            .ok_or_else(|| ApiError::known("冒烟任务不存在"))?;
+        current["status"] = json!(3);
+        current["finishCount"] = json!(current["finishCount"].as_u64().unwrap_or(0) + 1);
+        self.activity["tickets"] = json!(self.activity["tickets"].as_u64().unwrap_or(0) + 1);
+        self.claims += 1;
+        Ok(json!({"ok":true}))
+    }
+
+    async fn draw(&mut self, id: &str) -> Result<Value, ApiError> {
+        if self.activity["id"] != id || self.activity["tickets"].as_u64().unwrap_or(0) == 0 {
+            return Err(ApiError::known("冒烟抽奖次数不足"));
+        }
+        self.activity["tickets"] = json!(self.activity["tickets"].as_u64().unwrap() - 1);
+        self.draws += 1;
+        Ok(json!({"rightsName":"桌面冒烟奖品"}))
+    }
+
+    async fn anniversary_ipc(&mut self, _command: &str, _data: Value) -> Result<Value, ApiError> {
+        Err(ApiError::known("冒烟服务不模拟周年庆客户端"))
+    }
+
+    async fn prize(&mut self, _id: &str, _inventory: &Value) -> Result<Value, String> {
+        Err("冒烟奖品不需要额外详情".into())
+    }
+}
 
 // 显式启动的隔离模式才允许测试命令，常规启动不开放测试权限。
 pub struct Smoke {
@@ -133,6 +306,11 @@ impl Smoke {
                 "championGames":[{"gameId":42,"gameName":"测试游戏"}],"winterGame":null,
                 "winter":{"startTime":now-86_400_000,"endTime":now+172_800_000,"status":1,"lotteryTicket":1,"tasks":[]}
             });
+        } else {
+            // 业务流使用模拟登录；普通布局断言保持初始未连接状态。
+            snapshot["connection"] = json!({"connected":false,"loggedIn":false});
+            snapshot["authenticated"] = json!(false);
+            snapshot["anniversary"] = Value::Null;
         }
         snapshot["run"]["logs"] = json!([
             {"time":"2026-11-10T02:09:58Z","level":"info","message":"界面测试数据已就绪，未连接客户端。"},
@@ -193,7 +371,7 @@ async fn inspect(app: &tauri::AppHandle, state: &Desktop, report: &Value) -> Res
         "rendered",
         "ipc",
         "importValidation",
-        "operationsBlocked",
+        "businessFlow",
         "navigation",
         "themeSwitch",
         "activityFilter",

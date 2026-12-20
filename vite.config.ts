@@ -24,7 +24,7 @@ export default defineConfig({
     sourcemap: debug,
   },
   test: {
-    include: ['test/frontend.test.ts'],
+    include: ['test/frontend.test.ts', 'test/ipc-contract.test.ts'],
     environment: 'node',
     clearMocks: true,
   },

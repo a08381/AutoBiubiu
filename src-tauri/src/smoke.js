@@ -1,5 +1,5 @@
 (() => {
-  const report = { rendered: false, ipc: false, importValidation: false, operationsBlocked: false,
+  const report = { rendered: false, ipc: false, importValidation: false, businessFlow: false,
     navigation: false, anniversary: false, themeSwitch: false, activityFilter: false, activitySelection: false,
     activityDetails: false, windowControls: false, desktopLayout: false, membershipDisplay: false, clientSettings: false,
     appSettings: false, operationLabel: false, manualUpdate: false, updateBanner: false, shutdownBanner: false };
@@ -53,7 +53,8 @@
         && released.run.ownedGameId === null && released.run.status === 'stopped';
       click('.nav-rail button[title="活动"]');
     } else {
-      report.releaseOwned = state.run.ownedGameId === null && state.run.status === 'stopped';
+      report.releaseOwned = state.run.ownedGameId === null
+        && ['stopped', 'completed'].includes(state.run.status);
     }
     const shutdownPreserved = previousShutdownAt === null || Number(previousShutdownAt) === state.shutdownAt;
     sessionStorage.setItem('smoke-shutdown-at', String(state.shutdownAt));
@@ -95,9 +96,26 @@
     input.closest('dialog')?.close();
     document.querySelector('[aria-label="收起提示"]')?.click();
 
-    try { await internals?.invoke('dispatch', { action: 'connect', payload: {} }); }
-    catch (_) { report.operationsBlocked = true; }
-    if (!report.operationsBlocked) return send({ error: '冒烟模式仍允许业务操作' });
+    let businessState = state.run.status === 'completed' ? state : undefined;
+    if (!businessState) {
+      try {
+        await internals?.invoke('dispatch', {
+          action: 'start',
+          payload: { ids: ['smoke-activity'], autoClickTasks: false },
+        });
+      } catch (error) {
+        return send({ error: `隔离任务分发失败：${error?.message || error}` });
+      }
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        businessState = await internals.invoke('get_state');
+        if (businessState.run.status === 'completed' || businessState.run.status === 'error') break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    report.businessFlow = businessState?.run.status === 'completed'
+      && businessState.run.results.length === 1 && businessState.run.pending === null
+      && businessState.smokeBusiness?.claims === 1 && businessState.smokeBusiness?.draws === 1;
+    if (!report.businessFlow) return send({ error: '真实 Engine 分发未完成隔离领奖流程' });
 
     // 隔离后台通过正常 IPC 返回合成活动，业务命令仍被阻止。
     const names = state.activities.map((activity) => activity.name);

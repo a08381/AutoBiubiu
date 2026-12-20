@@ -23,7 +23,7 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "build": "npm run check && vite build",
     "test": "npm run test:frontend && npm run test:rust && npm run test:packaging && npm run test:release",
-    "test:frontend": "vitest run test/frontend.test.ts && vitest run --config vitest.interaction.config.ts test/frontend-interaction.test.ts",
+    "test:frontend": "vitest run test/frontend.test.ts test/ipc-contract.test.ts && vitest run --config vitest.interaction.config.ts test/frontend-interaction.test.ts",
     "test:rust": "node scripts/cargo.mjs test --manifest-path src-tauri/Cargo.toml",
     "test:desktop": "node scripts/smoke-desktop.js",
     "test:packaging": "node --test test/portable.test.mjs",
