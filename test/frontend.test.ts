@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const desktop = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: vi.fn() }));
@@ -26,6 +25,7 @@ import { render } from 'svelte/server';
 import MembershipInfo from '../src/lib/MembershipInfo.svelte';
 import ClientSettingsPanel from '../src/lib/ClientSettingsPanel.svelte';
 import UpdateBanner from '../src/lib/UpdateBanner.svelte';
+import TitleBar from '../src/lib/TitleBar.svelte';
 import Anniversary from '../src/lib/Anniversary.svelte';
 import DurationTrend from '../src/lib/DurationTrend.svelte';
 import RecordList from '../src/lib/RecordList.svelte';
@@ -47,7 +47,7 @@ describe('周年庆任务', () => {
       tasks: [{ title: '签到', subTitle: '每天 1 次', type: 12, status: 3 }] },
   };
   const run: RunState = { status: 'idle', logs: [], results: [], pending: null, elapsed: 0, group: null };
-  const snapshot = { connection: { connected: true, loggedIn: true }, anniversary: progress, run };
+  const snapshot = { connection: { connected: true, loggedIn: true }, anniversary: progress, run, shutdownAt: null };
   const props = { snapshot, now, locked: false, busyAction: null, runBusy: false, stopDisabled: true,
     onaction: async () => true, onstop: () => {} };
 
@@ -66,6 +66,12 @@ describe('周年庆任务', () => {
   });
 
   it('待核对时禁止再次执行，断开后隐藏账号进度并保留停止入口', () => {
+    const countdown = { ...snapshot, shutdownAt: now + 1000 };
+    const waiting = render(Anniversary, { props: { ...props, snapshot: countdown } }).body;
+    expect(waiting).toMatch(/class="primary"[^>]*disabled/);
+    expect(waiting).toContain('请先取消自动关机');
+    const expired = render(Anniversary, { props: { ...props, snapshot: countdown, now: now + 1000 } }).body;
+    expect(expired).toMatch(/<button[^>]*class="primary"(?![^>]*disabled)[^>]*>/);
     const pending = { ...run, pending: { kind: 'anniversary', taskId: 'growthStory' } };
     const blocked = render(Anniversary, { props: { ...props, snapshot: { ...snapshot, run: pending } } }).body;
     expect(blocked).toMatch(/class="primary"[^>]*disabled/);
@@ -101,19 +107,11 @@ describe('周年庆任务', () => {
   });
 });
 
-describe('更新横幅', () => {
-  it('仅在启动时检查一次更新，定时器用于本机状态轮询与关机倒计时', () => {
-    // Node 环境不执行 onMount，直接检查应用的生命周期调度。
-    const source = readFileSync(new URL('../src/App.svelte', import.meta.url), 'utf8');
-    const lifecycle = source.match(/onMount\(\(\) => \{([\s\S]*?)\n  \}\);/)?.[1] ?? '';
-    expect(lifecycle.match(/refreshUpdate\(\)/g)).toHaveLength(1);
-    expect(lifecycle).toContain('void refreshUpdate();');
-    expect(lifecycle.match(/window\.setInterval\(/g)).toHaveLength(2);
-    expect(lifecycle).toContain('const timer = window.setInterval(() => { void refreshState(); }, 2000);');
-    expect(lifecycle).toContain('const clock = window.setInterval(() => { now = Date.now(); }, 1000);');
-    expect(lifecycle).toContain('window.clearInterval(timer);');
-    expect(lifecycle).toContain('window.clearInterval(clock);');
-    expect(lifecycle).not.toContain('updateTimer');
+describe('标题栏和更新横幅', () => {
+  it('关闭按钮提示与应用设置一致', () => {
+    const view = (exitOnClose: boolean) => render(TitleBar, { props: { exitOnClose, onerror: vi.fn() } }).body;
+    expect(view(true)).toContain('aria-label="退出应用" title="退出应用"');
+    expect(view(false)).toContain('aria-label="关闭到托盘" title="关闭到托盘 · 任务继续运行"');
   });
 
   it('显示新旧版本、下载入口和关闭按钮', () => {
@@ -249,6 +247,7 @@ describe('桌面活动工作区', () => {
       expect(trend).toHaveLength(12);
       expect(trend.at(-2)).toMatchObject({ key: '2026-01-05', membershipSeconds: 10800, accelerationSeconds: 1800 });
       expect(formatTrendDuration(90_000)).toBe('1 天 1 小时');
+      expect(formatTrendDuration(91_800)).toBe('1 天 1 小时 30 分钟');
       expect(formatTrendDuration(5_400)).toBe('1 小时 30 分钟');
     });
 
@@ -265,7 +264,7 @@ describe('桌面活动工作区', () => {
     });
 
     it('同一天和同一周的部分加速记录保留已核验秒数，图表标明缺口', () => {
-      const time = Date.now();
+      const time = now;
       const mixed = [
         { time, membershipSeconds: 3600, accelerationSeconds: null },
         { time, membershipSeconds: 0, accelerationSeconds: 750 },
@@ -275,7 +274,7 @@ describe('桌面活动工作区', () => {
           accelerationSeconds: 750, accelerationComplete: false,
         });
       }
-      const { body } = render(DurationTrend, { props: { history: mixed } });
+      const { body } = render(DurationTrend, { props: { history: mixed, now } });
       expect(body).toContain('主动停止和异常中断');
       expect(body).toContain('已发放的会员奖品');
       expect(body).toContain('<strong>12 分钟</strong>');
@@ -283,10 +282,10 @@ describe('桌面活动工作区', () => {
     });
 
     it('仅有缺失记录时显示未记录，短于一分钟的已核验进度显示秒数', () => {
-      const entry = { time: Date.now(), membershipSeconds: 3600, accelerationSeconds: null };
-      const unknown = render(DurationTrend, { props: { history: [entry] } }).body;
+      const entry = { time: now, membershipSeconds: 3600, accelerationSeconds: null };
+      const unknown = render(DurationTrend, { props: { history: [entry], now } }).body;
       expect(unknown.match(/<strong>未记录<\/strong>/g)).toHaveLength(2);
-      const partial = render(DurationTrend, { props: { history: [entry, { ...entry, accelerationSeconds: 25.75 }] } }).body;
+      const partial = render(DurationTrend, { props: { history: [entry, { ...entry, accelerationSeconds: 25.75 }], now } }).body;
       expect(partial).toContain('25 秒（记录不完整）');
     });
   });
@@ -308,7 +307,7 @@ describe('桌面活动工作区', () => {
 });
 
 function task(overrides: Partial<ActivityTask> = {}): ActivityTask {
-  return { id: 1, type: 7, title: '加速《游戏》10分钟', ...overrides };
+  return { id: 1, type: 7, platformId: 6, canConfigure: true, title: '加速《游戏》10分钟', ...overrides };
 }
 
 describe('前端格式化与输入校验', () => {
@@ -336,36 +335,31 @@ describe('前端格式化与输入校验', () => {
     }
   });
 
-  it('仅允许配置非移动端的加速任务', () => {
-    expect(canConfigure(task())).toBe(true);
+  it('按后台判定展示任务的配置入口', () => {
+    expect(canConfigure(task({ title: '加速《Helios》10分钟' }))).toBe(true);
     expect(canConfigure(task({ title: '加速《GTA6》PS5 版', platformId: 8 }))).toBe(true);
-    expect(canConfigure(task({ type: 11 }))).toBe(false);
-    for (const hint of ['手机端', '移动端', '安卓', 'iOS', '手游']) {
-      expect(canConfigure(task({ title: `加速《游戏》${hint}10分钟` })), hint).toBe(false);
-    }
-    expect(canConfigure(task({ description: '移动端任务' }))).toBe(false);
+    expect(canConfigure(task({ canConfigure: false }))).toBe(false);
+    expect(canConfigure(task({ type: 11, canConfigure: undefined }))).toBe(false);
   });
 
   it('仅有后台移动端说明时也禁止配置，不显示已有映射', () => {
     const reason = '这是手机端加速任务，PC 客户端不计入';
-    const mobile = task({ platformId: 6, reason });
+    const mobile = task({ platformId: 6, canConfigure: false, reason });
     const mapping: GameMapping = { gameId: 42, gameName: '测试游戏', platformId: 6, seconds: 600 };
     expect(canConfigure(mobile)).toBe(false);
     expect(mappingDescription(mobile, mapping)).toBe(reason);
   });
 
-  it('使用官方平台编号；有主机提示的旧任务不默认成 PC', () => {
+  it('使用后台平台编号，缺失或未知平台时提示确认', () => {
     expect(taskPlatformId(task())).toBe(6);
     expect(taskPlatformId(task({ title: '加速《FPS 游戏》' }))).toBe(6);
     for (const [platformId, label] of [[6, 'PC'], [7, 'Switch'], [8, 'PlayStation'], [9, 'Xbox'], [10, 'Steam Deck']] as const) {
       expect(taskPlatformId(task({ platformId }))).toBe(platformId);
       expect(platformLabel(platformId)).toBe(label);
     }
-    for (const hint of ['ＰＳ５版', 'Xbox Series X', 'Switch 版', 'SteamDeck 版', '主机端']) {
-      const cachedTask = task({ description: hint });
-      expect(taskPlatformId(cachedTask)).toBeUndefined();
-      expect(mappingDescription(cachedTask)).toContain('平台待确认');
-    }
+    const cachedTask = task({ platformId: undefined });
+    expect(taskPlatformId(cachedTask)).toBeUndefined();
+    expect(mappingDescription(cachedTask)).toContain('平台待确认');
     expect(taskPlatformId(task({ platformId: 99 }))).toBeUndefined();
   });
 
@@ -393,7 +387,7 @@ describe('前端格式化与输入校验', () => {
     }
     expect(mappingDescription(task({ reason: '活动规则不支持' }))).toBe('PC · 活动规则不支持');
     expect(mappingDescription(task({ supported: false }))).toBe('PC · 待匹配游戏，请选择游戏、区服和时长');
-    expect(mappingDescription(task({ type: 11, description: '请分享活动' }))).toBe('请分享活动');
+    expect(mappingDescription(task({ type: 11, canConfigure: false, description: '请分享活动' }))).toBe('请分享活动');
   });
 
   it('保持任务编号类型，映射状态和错误详情可读', () => {
@@ -473,9 +467,9 @@ describe('桌面 IPC 契约', () => {
     desktop.invoke.mockResolvedValueOnce(update).mockResolvedValueOnce(undefined).mockResolvedValueOnce(null);
     expect(await checkUpdate()).toEqual(update);
     await openLatestRelease();
-    expect(await checkUpdate()).toBeNull();
+    expect(await checkUpdate(true)).toBeNull();
     expect(desktop.invoke.mock.calls).toEqual([
-      ['check_update', undefined], ['open_latest_release', undefined], ['check_update', undefined],
+      ['check_update', { manual: false }], ['open_latest_release', undefined], ['check_update', { manual: true }],
     ]);
   });
 

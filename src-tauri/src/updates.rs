@@ -23,15 +23,14 @@ struct Release {
     prerelease: bool,
 }
 
-#[derive(Default)]
 struct CachedCheck {
-    checked_at: Option<Instant>,
-    result: Option<Result<Option<ReleaseUpdate>, String>>,
+    checked_at: Instant,
+    update: Option<ReleaseUpdate>,
 }
 
 pub struct UpdateChecker {
     http: reqwest::Client,
-    cache: Mutex<CachedCheck>,
+    cache: Mutex<Option<CachedCheck>>,
 }
 
 impl UpdateChecker {
@@ -45,32 +44,40 @@ impl UpdateChecker {
             .map_err(|_| "建立更新检查客户端失败".to_owned())?;
         Ok(Self {
             http,
-            cache: Mutex::new(CachedCheck::default()),
+            cache: Mutex::new(None),
         })
     }
 
-    pub async fn check(&self) -> (Result<Option<ReleaseUpdate>, String>, bool) {
+    pub async fn check(&self, manual: bool) -> (Result<Option<ReleaseUpdate>, String>, bool) {
+        self.check_at(LATEST_API, manual).await
+    }
+
+    async fn check_at(
+        &self,
+        url: &str,
+        manual: bool,
+    ) -> (Result<Option<ReleaseUpdate>, String>, bool) {
         // 更新请求独立于任务引擎；缓存也合并窗口重载产生的并发请求。
         let mut cache = self.cache.lock().await;
-        if cache
-            .checked_at
-            .is_some_and(|at| at.elapsed() < CHECK_INTERVAL)
+        if let Some(hit) = cache
+            .as_ref()
+            .filter(|entry| !manual && entry.checked_at.elapsed() < CHECK_INTERVAL)
         {
-            if let Some(result) = &cache.result {
-                return (result.clone(), false);
-            }
+            return (Ok(hit.update.clone()), false);
         }
-        let result = self.fetch().await;
-        cache.checked_at = Some(Instant::now());
-        cache.result = Some(result.clone());
+        let result = self.fetch(url).await;
+        *cache = result.as_ref().ok().map(|update| CachedCheck {
+            checked_at: Instant::now(),
+            update: update.clone(),
+        });
         (result, true)
     }
 
-    async fn fetch(&self) -> Result<Option<ReleaseUpdate>, String> {
+    async fn fetch(&self, url: &str) -> Result<Option<ReleaseUpdate>, String> {
         // 不沿用活动服务的 Cookie 或客户端会话，只读取固定仓库的公开 Release。
         let mut response = self
             .http
-            .get(LATEST_API)
+            .get(url)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .send()
@@ -144,17 +151,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_checks_retry_immediately_and_manual_checks_bypass_the_cache() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/latest", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (status, body) in [
+                ("503 Service Unavailable", vec![]),
+                ("200 OK", release("v9999.0.0")),
+                ("200 OK", release("v9999.0.1")),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                while lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .is_some_and(|line| !line.is_empty())
+                {}
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            }
+        });
+        let checker = UpdateChecker {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            cache: Mutex::new(None),
+        };
+        let (failed, checked) = checker.check_at(&url, false).await;
+        assert!(checked && failed.unwrap_err().contains("503"));
+        for (manual, expected) in [(false, "9999.0.0"), (true, "9999.0.1")] {
+            let (result, checked) = checker.check_at(&url, manual).await;
+            assert!(checked);
+            assert_eq!(
+                result.as_ref().unwrap().as_ref().unwrap().latest_version,
+                expected
+            );
+            assert_eq!(checker.check_at(&url, false).await, (result, false));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "仅显式验证时访问 GitHub 公开 Release，不接入活动客户端"]
     async fn github_latest_release_live() {
         let checker = UpdateChecker::new().unwrap();
-        let (result, checked) = checker.check().await;
+        let (result, checked) = checker.check(false).await;
         let result = result.unwrap();
         assert!(checked);
         println!(
             "GitHub latest checked: current={}, update={result:?}",
             env!("CARGO_PKG_VERSION")
         );
-        assert_eq!(checker.check().await, (Ok(result), false));
+        assert_eq!(checker.check(false).await, (Ok(result), false));
     }
 
     #[test]

@@ -139,7 +139,7 @@ mod windows {
             Registry::*,
             Threading::{
                 GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-                QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+                QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, INFINITE,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             },
         },
@@ -438,20 +438,40 @@ mod windows {
         }
     }
 
-    fn start_elevated(executable: &Path, port: u16) -> Result<(), String> {
+    const CONFIRM_TIMEOUT: &str = "管理员连接确认超时，请重试";
+    const HELPER_TIMED_OUT: i32 = 2;
+
+    // 仅辅助进程使用。弹窗线程只能回传选择，超时后主线程直接结束辅助进程。
+    fn helper_dialog(
+        timeout: Duration,
+        show: impl FnOnce() -> i32 + Send + 'static,
+    ) -> Option<i32> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(show());
+        });
+        rx.recv_timeout(timeout).ok()
+    }
+
+    fn start_elevated(executable: &Path, port: u16, in_helper: bool) -> Result<(), String> {
         let processes = running(executable)?;
         if !processes.is_empty() {
             let message = wide(format!(
                 "需要重启以下客户端以开启本机调试端口 {port}：\n\n{}\n\n当前加速会中断。是否继续？",
                 executable.display()
             ));
-            let answer = unsafe {
+            let confirm = move || unsafe {
                 MessageBoxW(
                     null_mut(),
                     message.as_ptr(),
                     wide("AutoBiubiu · 确认重启客户端").as_ptr(),
                     MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND,
                 )
+            };
+            let answer = if in_helper {
+                helper_dialog(Duration::from_secs(120), confirm).ok_or(CONFIRM_TIMEOUT)?
+            } else {
+                confirm()
             };
             if answer != IDYES {
                 return Err("已取消客户端重启".into());
@@ -469,6 +489,18 @@ mod windows {
             .spawn()
             .map_err(|e| format!("启动 biubiu 失败：{e}"))?;
         check_initial_exit(child)
+    }
+
+    #[test]
+    fn late_administrator_confirmation_expires() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let answer = helper_dialog(Duration::from_millis(10), move || {
+            wait.recv().unwrap();
+            IDYES
+        });
+        release.send(()).unwrap();
+        assert_eq!(answer, None);
+        assert_eq!(helper_dialog(Duration::from_secs(1), || IDYES), Some(IDYES));
     }
 
     #[test]
@@ -504,7 +536,7 @@ mod windows {
 
     pub fn launch(executable: &Path, port: u16) -> Result<(), String> {
         if elevated()? {
-            return start_elevated(executable, port);
+            return start_elevated(executable, port, false);
         }
         let own = std::env::current_exe().map_err(|e| format!("读取应用路径失败：{e}"))?;
         let parameters = wide(format!(
@@ -530,19 +562,16 @@ mod windows {
             return Err("未取得管理员连接进程句柄".into());
         }
         let helper = Handle(info.hProcess);
-        let wait = unsafe { WaitForSingleObject(helper.0, 120_000) };
-        if wait == WAIT_TIMEOUT {
-            unsafe {
-                TerminateProcess(helper.0, 1);
-            }
-            return Err("管理员连接确认超时，请重试".into());
-        }
+        let wait = unsafe { WaitForSingleObject(helper.0, INFINITE) };
         if wait != WAIT_OBJECT_0 {
             return Err(last_error("等待管理员连接进程失败"));
         }
         let mut code = 1;
         if unsafe { GetExitCodeProcess(helper.0, &mut code) } == 0 {
             return Err(last_error("读取连接进程结果失败"));
+        }
+        if code == HELPER_TIMED_OUT as u32 {
+            return Err(CONFIRM_TIMEOUT.into());
         }
         if code != 0 {
             return Err("客户端连接未完成或已取消，请查看管理员确认窗口中的提示".into());
@@ -558,17 +587,20 @@ mod windows {
             if !elevated()? {
                 return Err("连接进程未取得管理员权限".into());
             }
-            start_elevated(&exe, port)
+            start_elevated(&exe, port, true)
         });
         if let Err(error) = result {
-            unsafe {
+            if error == CONFIRM_TIMEOUT {
+                return HELPER_TIMED_OUT;
+            }
+            helper_dialog(Duration::from_secs(120), move || unsafe {
                 MessageBoxW(
                     null_mut(),
                     wide(&error).as_ptr(),
                     wide("AutoBiubiu · 连接客户端").as_ptr(),
                     MB_ICONERROR | MB_SETFOREGROUND,
-                );
-            }
+                )
+            });
             1
         } else {
             0

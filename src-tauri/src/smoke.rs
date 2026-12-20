@@ -15,6 +15,7 @@ pub struct Smoke {
     dir: Option<PathBuf>,
     phase: AtomicUsize,
     second: AtomicBool,
+    pub directory_opens: AtomicUsize,
     checks: Mutex<Value>,
     shutdown_at: Mutex<Option<i64>>,
     shutdown_cancel_attempted: AtomicBool,
@@ -50,6 +51,7 @@ impl Smoke {
             dir,
             phase: AtomicUsize::new(0),
             second: AtomicBool::new(false),
+            directory_opens: AtomicUsize::new(0),
             checks: Mutex::new(json!({})),
         })
     }
@@ -68,6 +70,10 @@ impl Smoke {
             return snapshot;
         }
         snapshot["shutdownAt"] = json!(*self.shutdown_at.lock().unwrap());
+        // 切换关闭方式期间，让下一次轮询带回一个后台操作，验证状态栏的中文提示。
+        if snapshot["appSettings"]["closeBehavior"] == "exit" {
+            snapshot["operation"] = json!("scan");
+        }
         let names = [
             "周末游戏时光，加速领取限时好礼",
             "冬日联机计划，和好友一起出发",
@@ -76,7 +82,7 @@ impl Smoke {
             "经典游戏回归，重温你的热爱",
             "本月会员福利，解锁专属礼遇",
         ];
-        let activities: Vec<Value> = names.iter().enumerate().map(|(index, name)| {
+        let mut activities: Vec<Value> = names.iter().enumerate().map(|(index, name)| {
             let id = format!("ui-fixture-{index}");
             let game = if index == 0 { "冒险游戏" } else { "联机游戏" };
             json!({
@@ -93,6 +99,7 @@ impl Smoke {
                 ]
             })
         }).collect();
+        crate::domain::normalize_task_platforms(&mut activities);
         let groups: Vec<Value> = activities
             .iter()
             .enumerate()
@@ -197,6 +204,11 @@ async fn inspect(app: &tauri::AppHandle, state: &Desktop, report: &Value) -> Res
         "desktopLayout",
         "membershipDisplay",
         "clientSettings",
+        "releaseOwned",
+        "settingsFailure",
+        "appSettings",
+        "manualUpdate",
+        "operationLabel",
         "updateBanner",
         "shutdownBanner",
     ];
@@ -208,6 +220,20 @@ async fn inspect(app: &tauri::AppHandle, state: &Desktop, report: &Value) -> Res
         let window = app.get_webview_window("main").ok_or("主窗口缺失")?;
         if app.tray_by_id("main-tray").is_none() {
             return Err("托盘图标缺失".into());
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetMenu, GetMenuItemID, GetSubMenu, PostMessageW, WM_COMMAND,
+            };
+            // 应用菜单和托盘共用全局监听。向隔离主窗口发送一次“应用 → 打开记录目录”。
+            let hwnd = window.hwnd().map_err(|e| e.to_string())?.0;
+            let command = unsafe { GetMenuItemID(GetSubMenu(GetMenu(hwnd), 0), 0) };
+            if command == u32::MAX
+                || unsafe { PostMessageW(hwnd, WM_COMMAND, command as usize, 0) } == 0
+            {
+                return Err("触发打开记录目录菜单失败".into());
+            }
         }
         std::fs::write(
             state
@@ -258,6 +284,14 @@ async fn inspect(app: &tauri::AppHandle, state: &Desktop, report: &Value) -> Res
         .map_err(|e| e.to_string())?
         .clone();
     checks["reload"] = json!(true);
+    #[cfg(windows)]
+    {
+        let opens = state.smoke.directory_opens.load(Ordering::SeqCst);
+        if opens != 1 {
+            return Err(format!("打开记录目录菜单触发了 {opens} 次，应为 1 次"));
+        }
+        checks["menuOnce"] = json!(true);
+    }
     checks["smallWindow"] = report["desktopLayout"].clone();
     checks["shutdownBanner"] = report["shutdownBanner"].clone();
     checks["shutdownCancellation"] = report["shutdownCancellation"].clone();
@@ -303,6 +337,7 @@ mod tests {
             dir,
             phase: AtomicUsize::new(0),
             second: AtomicBool::new(false),
+            directory_opens: AtomicUsize::new(0),
             checks: Mutex::new(json!({})),
         }
     }

@@ -1,5 +1,7 @@
 use serde_json::Value;
 
+pub(crate) const SETTLEMENT_SECONDS: f64 = 5.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FreeAccess {
     Limited { start: i64, end: i64 },
@@ -21,9 +23,13 @@ impl FreeAccess {
     }
 
     // 只表示客户端目录提供的排队依据，不代表实际加速使用了哪项权益。
-    pub(crate) fn kind(self, now: i64) -> Option<&'static str> {
+    pub(crate) fn kind(self, now: i64, required_seconds: f64) -> Option<&'static str> {
         match self {
-            Self::Limited { start, end } if start < now && now < end => Some("limited-free"),
+            Self::Limited { start, end }
+                if start < now && (end - now) as f64 > required_seconds * 1000.0 =>
+            {
+                Some("limited-free")
+            }
             Self::Catalog => Some("free-catalog"),
             _ => None,
         }
@@ -41,15 +47,26 @@ mod tests {
         let end = start + 10_000;
         let info = json!({"limitFreeInfo":{"startTime":start.to_string(),"endTime":end}});
         let access = FreeAccess::from_game(&info, true);
-        assert_eq!(access.kind(start), None);
-        assert_eq!(access.kind(start + 1), Some("limited-free"));
-        assert_eq!(access.kind(end), None);
+        assert_eq!(access.kind(start, 1.0), None);
+        assert_eq!(access.kind(start + 1, 1.0), Some("limited-free"));
+        assert_eq!(access.kind(start + 500, 4.5 + SETTLEMENT_SECONDS), None);
         assert_eq!(
-            FreeAccess::from_game(&json!({}), true).kind(end),
+            access.kind(start + 499, 4.5 + SETTLEMENT_SECONDS),
+            Some("limited-free")
+        );
+        assert_eq!(access.kind(end, 0.0), None);
+        assert_eq!(
+            FreeAccess::from_game(&json!({}), true).kind(end, 600.0),
             Some("free-catalog")
         );
-        assert_eq!(FreeAccess::from_game(&json!({}), false).kind(end), None);
+        assert_eq!(
+            FreeAccess::from_game(&json!({}), false).kind(end, 0.0),
+            None
+        );
         let incomplete = json!({"limitFreeInfo":{"endTime":end}});
-        assert_eq!(FreeAccess::from_game(&incomplete, true).kind(end), None);
+        assert_eq!(
+            FreeAccess::from_game(&incomplete, true).kind(end, 0.0),
+            None
+        );
     }
 }

@@ -12,6 +12,8 @@ pub const ROUTE: &str = "/activity/activityTemplate";
 
 const MOBILE_REASON: &str = "这是手机端加速任务，PC 客户端不计入";
 const REQUIREMENT_REASON: &str = "请在任务设置中指定游戏和加速分钟数";
+// 英文单位可紧接中文说明，但不能截取版本号或游戏名中的字母。
+const DURATION_UNIT: &str = r"(?:分钟|小时|秒钟?|(?:min(?:ute)?s?|hours?|h|seconds?|s)(?-u:\b))";
 const CHINA_SERVER_MARKERS: &[&str] = &[
     "中国大陆服",
     "大陆服",
@@ -47,23 +49,28 @@ pub fn platform_name(platform: i64) -> &'static str {
 }
 
 pub fn task_platform(task: &Value) -> Result<i64, String> {
-    let text = format!(
-        "{} {} {}",
-        text_or_empty(task.get("title")),
-        text_or_empty(task.get("subTitle")),
-        text_or_empty(task.get("description"))
-    );
-    static QUOTED: OnceLock<Regex> = OnceLock::new();
-    let text = QUOTED
+    let text: String = task_text(task)
+        .chars()
+        .map(|c| match c {
+            '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+            _ => c,
+        })
+        .collect();
+    static GAME: OnceLock<Regex> = OnceLock::new();
+    static PS_NOTE: OnceLock<Regex> = OnceLock::new();
+    let hints = GAME
         .get_or_init(|| Regex::new(r"《[^》]*》").expect("游戏名正则表达式无效"))
-        .replace_all(&text, "");
+        .replace_all(&text, " ");
+    let text = PS_NOTE
+        .get_or_init(|| Regex::new(r"(?i)(?-u:\b)PS\s*:").expect("备注正则表达式无效"))
+        .replace_all(&hints, " ");
     static PLATFORMS: OnceLock<Vec<(i64, Regex)>> = OnceLock::new();
     let platforms = PLATFORMS.get_or_init(|| {
         [
             (7, r"(?i)Switch|任天堂"),
-            (8, r"(?i)PS[45]?\s*(?:端|主机|平台)|\bPS[45]?\b|PlayStation"),
+            (8, r"(?i)(?-u:\b)PS[45]?(?-u:\b)|PlayStation"),
             (9, r"(?i)Xbox"),
-            (10, r"(?i)Steam\s*Deck"),
+            (10, r"(?i)Steam[\s-]*Deck"),
         ]
         .into_iter()
         .map(|(id, pattern)| (id, Regex::new(pattern).expect("任务平台正则表达式无效")))
@@ -76,7 +83,11 @@ pub fn task_platform(task: &Value) -> Result<i64, String> {
         .collect();
     match matched.as_slice() {
         [platform] => Ok(*platform),
-        [] if text.contains("主机") => Err("主机任务的平台不明确，请确认任务要求".to_owned()),
+        [] if text.contains("主机") || text.contains("游戏机") => {
+            Err("主机任务的平台不明确，请确认任务要求".to_owned())
+        }
+        // 旧缓存会把 PS 备注误记成 PlayStation 平台。
+        [] if task["platformId"] == 8 && text != hints => Ok(PC_PLATFORM),
         [] => match task.get("platformId").filter(|value| !value.is_null()) {
             Some(value) => value
                 .as_i64()
@@ -96,19 +107,21 @@ pub fn normalize_task_platforms(activities: &mut [Value]) {
             .into_iter()
             .flatten()
     }) {
-        if let Some(reason) = mobile_task_reason(task) {
-            task["supported"] = json!(false);
-            task["reason"] = json!(reason);
+        if !number_is(task.get("type"), 7) {
+            task["canConfigure"] = json!(false);
             continue;
         }
-        if number_is(task.get("type"), 7) {
-            match task_platform(task) {
-                Ok(platform) => task["platformId"] = json!(platform),
-                Err(reason) => {
-                    task["supported"] = json!(false);
-                    task["reason"] = json!(reason);
-                }
-            }
+        let mut requirement = task_requirement(task);
+        task["canConfigure"] = json!(!requirement["platformId"].is_null());
+        if requirement["platformId"].is_null() {
+            task["supported"] = json!(false);
+            task["reason"] = requirement["reason"].take();
+            continue;
+        }
+        task["platformId"] = requirement["platformId"].take();
+        if requirement["supported"] == true {
+            task["gameName"] = requirement["gameName"].take();
+            task["seconds"] = requirement["seconds"].take();
         }
     }
 }
@@ -189,9 +202,9 @@ fn task_game_name(task: &Value) -> Option<String> {
     let quoted_name = QUOTED_NAME
         .get_or_init(|| Regex::new(r"《([^》]+)》").expect("书名号游戏名正则表达式无效"));
     let plain_name = PLAIN_NAME.get_or_init(|| {
-        Regex::new(
-            r"(?i)加速\s*(.+?)(?:超|超过|满|达到|[0-9]+(?:\.[0-9]+)?\s*(?:分钟|min|小时|秒))",
-        )
+        Regex::new(&format!(
+            r"(?i)加速\s*(.+?)(?:超|超过|满|达到|[0-9]+(?:\.[0-9]+)?\s*{DURATION_UNIT})"
+        ))
         .expect("游戏名正则表达式无效")
     });
     let clean_name = CLEAN_NAME.get_or_init(|| {
@@ -247,8 +260,10 @@ pub fn task_requirement(task: &Value) -> Value {
 
     static DURATION: OnceLock<Regex> = OnceLock::new();
     let duration = DURATION.get_or_init(|| {
-        Regex::new(r"(?i)(?:累计)?加速[^。\n]*?([+-]?[0-9]+(?:\.[0-9]+)?)\s*(分钟|min(?:ute)?s?|小时|hours?|h|秒钟?|seconds?|s)")
-            .expect("任务时长正则表达式无效")
+        Regex::new(&format!(
+            r"(?i)(?:累计)?加速[^。\n]*?([+-]?[0-9]+(?:\.[0-9]+)?)\s*({DURATION_UNIT})"
+        ))
+        .expect("任务时长正则表达式无效")
     });
 
     // 必须从“加速”之后匹配时长，避免将游戏版本、日期和抽奖次数当作时长。
@@ -339,9 +354,16 @@ pub fn simplify_activity(entry: &Value, info: &Value, config: &Value) -> Result<
             let mut simplified = json!({
                 "id": task_id,
                 "title": truthy_field(task, "title").cloned().unwrap_or(json!("")),
-                "description": description,
-                "finishCount": truthy_field(task, "finishCount").cloned().unwrap_or(json!(0))
+                "description": description
             });
+            // 缺失计数不能作为领取前的零基线。
+            let count = &task["finishCount"];
+            if let Some(count) = count
+                .as_u64()
+                .or_else(|| count.as_str()?.trim().parse::<u64>().ok())
+            {
+                simplified["finishCount"] = json!(count);
+            }
             for key in ["type", "status", "awardNum"] {
                 insert_present(&mut simplified, key, task.get(key));
             }
@@ -349,6 +371,10 @@ pub fn simplify_activity(entry: &Value, info: &Value, config: &Value) -> Result<
                 (simplified.as_object_mut(), task_requirement(task))
             {
                 output.extend(requirement);
+                output.insert(
+                    "canConfigure".into(),
+                    json!(output.contains_key("platformId")),
+                );
             }
             tasks.push(simplified);
         }
@@ -707,7 +733,7 @@ fn is_mobile(text: &str) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN
         .get_or_init(|| {
-            Regex::new(r"(?i)手机端|移动端|安卓|iOS(?:端|版|平台|$|[^a-z])|手游")
+            Regex::new(r"手机端|移动端|安卓|手游|iOS(?:$|[^a-zA-Z])|(?i:(?:^|[^a-z])ios(?:$|[^a-z])|ios(?:端|版|平台))")
                 .expect("手机任务正则表达式无效")
         })
         .is_match(text)
@@ -981,6 +1007,9 @@ mod tests {
             ("每天加速街头霸王6 游戏 超10分钟", "街头霸王6", 600),
             ("加速PUBG 30min", "PUBG", 1800),
             ("加速《游戏2》1.5小时", "游戏2", 5400),
+            ("加速GTA5Steam版10分钟", "GTA5Steam版", 600),
+            ("加速战地2042S5赛季10分钟", "战地2042S5赛季", 600),
+            ("加速赛车2HD版1h以上", "赛车2HD版", 3600),
         ] {
             assert_eq!(
                 task_requirement(&json!({"type":7,"title":title,"subTitle":"获得1次抽奖机会"})),
@@ -1046,7 +1075,14 @@ mod tests {
 
     #[test]
     fn warframe_pc_requirements_keep_the_original_search_name() {
-        for name in ["Warframe", "WARFRAME", "星际战甲", "星際戰甲"] {
+        for name in [
+            "Warframe",
+            "WARFRAME",
+            "星际战甲",
+            "星際戰甲",
+            "Helios",
+            "Bioshock",
+        ] {
             assert_eq!(
                 task_requirement(&json!({"type":7,"title":format!("加速《{name}》PC端5分钟")})),
                 json!({"supported":true,"gameName":name,"seconds":300,"platformId":6})
@@ -1083,9 +1119,9 @@ mod tests {
     #[test]
     fn mobile_cache_uses_task_description_and_preserves_reward_state() {
         let pc = json!({"id":101,"type":7,"title":"加速《星际战甲》PC端5分钟",
-            "status":2,"finishCount":1,"supported":true,"gameName":"星际战甲","seconds":300,"platformId":6});
+            "status":2,"finishCount":1,"supported":true,"gameName":"星际战甲","seconds":300,"platformId":6,"canConfigure":true});
         let other = json!({"id":2,"type":7,"title":"加速《边狱公司》手机端10分钟",
-            "status":1,"finishCount":0,"supported":false,"reason":MOBILE_REASON});
+            "status":1,"finishCount":0,"supported":false,"reason":MOBILE_REASON,"canConfigure":false});
         let mut activities = [json!({"id":"a","tasks":[
             {"id":"mobile-202","type":7,"title":"Warframe","description":"加速《Warframe》移动端10分钟",
                 "status":2,"finishCount":3,"supported":true,"gameName":"Warframe","seconds":600,
@@ -1096,6 +1132,7 @@ mod tests {
         normalize_task_platforms(&mut activities);
         let task = &activities[0]["tasks"][0];
         assert_eq!(task["id"], "mobile-202");
+        assert_eq!(task["canConfigure"], false);
         assert_eq!(task["status"], 2);
         assert_eq!(task["finishCount"], 3);
         assert_eq!(task["supported"], false);
@@ -1229,7 +1266,7 @@ mod tests {
         let info = json!({"startTime":10,"endTime":20,"activeCoverImg":"详情封面","isOver":1,"lotteryTicket":"3",
         "freeGiftModule":{"id":1},"tasks":[
             {"taskId":123,"type":7,"status":2,"title":"加速《游戏》10min","subTitle":"获得1次抽奖机会","awardNum":2,"finishCount":1},
-            {"taskId":"00123","type":7,"status":1,"title":"加速《游戏》5min"},
+            {"taskId":"00123","type":7,"status":1,"title":"加速《游戏》5min","finishCount":"2"},
             {"type":11,"title":"游戏内累计生存时间30分钟"},
             {"taskId":0,"type":7,"title":"加速《游戏》1min"}
         ]});
@@ -1251,10 +1288,13 @@ mod tests {
         assert_eq!(
             result["tasks"][0],
             json!({"id":123,"type":7,"status":2,"title":"加速《游戏》10min",
-            "description":"获得1次抽奖机会","awardNum":2,"finishCount":1,"supported":true,"gameName":"游戏","seconds":600,"platformId":6})
+            "description":"获得1次抽奖机会","awardNum":2,"finishCount":1,"supported":true,"gameName":"游戏","seconds":600,"platformId":6,"canConfigure":true})
         );
         assert_eq!(result["tasks"][1]["id"], "00123");
+        assert_eq!(result["tasks"][1]["finishCount"], 2);
         assert_eq!(result["tasks"][2]["id"], "type-11");
+        assert_eq!(result["tasks"][2]["canConfigure"], false);
+        assert!(result["tasks"][2].get("finishCount").is_none());
         assert_eq!(result["tasks"][3]["id"], 0);
         assert!(result["tasks"][1].get("awardNum").is_none());
     }
@@ -1378,9 +1418,12 @@ mod tests {
     fn requirement_distinguishes_console_tasks_from_the_pc_client() {
         for (suffix, platform) in [
             ("PS端", 8),
+            ("PS5版", 8),
+            ("ＰＳ５版", 8),
             ("Xbox端", 9),
             ("Switch端", 7),
             ("Steam Deck端", 10),
+            ("Steam-Deck 版", 10),
         ] {
             let task = json!({"type":7,"title":format!("加速《GTA6》{suffix}10min"),
                 "subTitle":format!("使用biubiu加速器（PC端）累计加速《GTA6》{suffix}10min")});
@@ -1395,7 +1438,17 @@ mod tests {
             6
         );
         assert!(task_platform(&json!({"title":"加速《GTA6》PS端或Xbox端10min"})).is_err());
+        assert_eq!(
+            task_platform(&json!({"title":"加速《GTA6》10min","subTitle":"PS：每日限领1次"}))
+                .unwrap(),
+            PC_PLATFORM
+        );
         assert!(task_platform(&json!({"title":"加速《GTA6》主机端10min"})).is_err());
+        assert!(task_platform(&json!({"title":"游戏机加速《GTA6》10min"})).is_err());
+        assert_eq!(
+            task_platform(&json!({"title":"加速《游戏机》10min"})).unwrap(),
+            PC_PLATFORM
+        );
         assert_eq!(
             task_requirement(&json!({"type":7,"title":"加速《游戏》10min","description":"手机端"}))
                 ["supported"],
@@ -1404,14 +1457,41 @@ mod tests {
     }
 
     #[test]
+    fn cached_requirements_correct_old_duration_and_platform_without_overriding_manual_time() {
+        let mut activities = [json!({"id":"a","tasks":[{
+            "id":"001","type":7,"status":1,"finishCount":2,"supported":true,
+            "title":"加速GTA5Steam版10分钟","description":"PS：每日限领1次",
+            "gameName":"GTA","seconds":5,"platformId":8
+        }]})];
+        normalize_task_platforms(&mut activities);
+        let task = &activities[0]["tasks"][0];
+        assert_eq!(task["platformId"], PC_PLATFORM);
+        assert_eq!(task["seconds"], 600);
+        assert_eq!(task["gameName"], "GTA5Steam版");
+        assert_eq!(task["finishCount"], 2);
+        let mapping = json!({"a:001":{"gameId":42,"manual":true,"seconds":720}});
+        assert_eq!(
+            build_plan(&activities, &mapping, None, NOW)["groups"][0]["seconds"],
+            720
+        );
+        assert_eq!(
+            task_platform(&json!({"title":"加速FPS游戏10分钟"})).unwrap(),
+            PC_PLATFORM
+        );
+        assert_eq!(task_platform(&json!({"platformId":8})).unwrap(), 8);
+    }
+
+    #[test]
     fn cached_console_tasks_reject_legacy_pc_mappings_even_when_manual() {
         let mut tasks = vec![json!({"id":"gta","tasks":[
             {"id":1,"type":7,"status":1,"title":"加速《GTA6》PS端10min","supported":true,"seconds":600},
-            {"id":2,"type":7,"status":1,"title":"加速《GTA6》Xbox端10min","supported":true,"seconds":600}
+            {"id":2,"type":7,"status":1,"title":"加速《GTA6》Xbox端10min","supported":true,"seconds":600},
+            {"id":3,"type":9,"status":1,"title":"点击领取","canConfigure":true}
         ]})];
         normalize_task_platforms(&mut tasks);
         assert_eq!(tasks[0]["tasks"][0]["platformId"], 8);
         assert_eq!(tasks[0]["tasks"][1]["platformId"], 9);
+        assert_eq!(tasks[0]["tasks"][2]["canConfigure"], false);
         for manual in [false, true] {
             let plan = build_plan(
                 &tasks,

@@ -4,7 +4,7 @@
   import type { DispatchRequest, MutationRequest, Snapshot } from './types';
 
   interface Props {
-    snapshot: Pick<Snapshot, 'connection' | 'anniversary' | 'run'> | null;
+    snapshot: Pick<Snapshot, 'connection' | 'anniversary' | 'run' | 'shutdownAt'> | null;
     now: number;
     locked: boolean;
     busyAction: DispatchRequest['action'] | null;
@@ -38,7 +38,8 @@
     return task.type === 14 && (task.status === 2 || (task.status === 1 && (accelerated || canAccelerate)));
   }));
   const canDraw = $derived(open && Boolean(progress?.winter.lotteryTicket || winterClaim));
-  const canStart = $derived(open && !blocked && Boolean(feedback || champion || (canDraw && draw) || winterClaim
+  const shuttingDown = $derived((snapshot?.shutdownAt ?? 0) > now);
+  const canStart = $derived(open && !blocked && !shuttingDown && Boolean(feedback || champion || (canDraw && draw) || winterClaim
     || todo.has('growthStory') || todo.has('yearReview') || canAccelerate));
 
   function resetOptions(): void {
@@ -145,6 +146,7 @@
     <div class="records-toolbar anniversary-actions">
       <p role="status">{#if runBusy && !run?.anniversary}常规活动正在运行
         {:else if refreshing}正在读取周年庆进度…
+        {:else if shuttingDown}请先取消自动关机，再启动任务。
         {:else if progress && !open}活动尚未开放或已结束，请刷新周年庆进度。
         {:else if run?.anniversary && run.message && run.status !== 'error'}{run.message}
         {:else if canStart}完成免费任务，领取冬促签到和加速奖励。

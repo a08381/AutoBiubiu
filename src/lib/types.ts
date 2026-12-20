@@ -17,6 +17,7 @@ export interface ActivityTask {
   description?: string;
   awardNum?: number;
   clickReward?: boolean;
+  canConfigure?: boolean;
   finishCount?: number;
   supported?: boolean;
   reason?: string;
@@ -200,7 +201,7 @@ export interface Snapshot {
   clientSettings?: ClientSettings;
   connection: Connection;
   membership?: Membership;
-  operation: string | null;
+  operation: DispatchRequest['action'] | null;
   authenticated: boolean;
   updatedAt: Timestamp | null;
   activities: Activity[];
@@ -221,6 +222,7 @@ export type DispatchRequest =
   | { action: 'connect' | 'membership' | 'stop' | 'stop-owned' | 'cancel-shutdown' | 'anniversary-refresh'; payload: Record<string, never> }
   | { action: 'anniversary-start'; payload: { voice?: string; championGameId?: number; draw: boolean } }
   | { action: 'client-settings'; payload: ClientSettings }
+  | { action: 'release-owned'; payload: { gameId: number; confirmed: true } }
   | { action: 'app-settings'; payload: AppSettings }
   | { action: 'scan'; payload: { publicOnly?: boolean } }
   | { action: 'import'; payload: { url: string } }

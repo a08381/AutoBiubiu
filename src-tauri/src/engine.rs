@@ -1,16 +1,18 @@
 use crate::{
-    backend::{AnniversaryProgress, ApiError, Backend},
+    backend::{AccelerationMonitor, AnniversaryProgress, ApiError, Backend},
     client_settings::{AppSettings, CloseBehavior},
     domain::{build_plan, day_key, now_ms, valid_interval},
-    entitlement::FreeAccess,
+    entitlement::{FreeAccess, SETTLEMENT_SECONDS},
     lease::Lease,
     storage::Storage,
 };
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    panic::AssertUnwindSafe,
     sync::{
         atomic::{AtomicBool, AtomicU16, Ordering},
         Arc, Mutex as StdMutex, OnceLock,
@@ -31,6 +33,18 @@ struct RunStart {
     time: i64,
     expires_at: Option<i64>,
     result_count: usize,
+}
+
+struct AccelerationClock {
+    monitor: Arc<dyn AccelerationMonitor>,
+    id: i64,
+    platform: i64,
+    area: Option<i64>,
+    previous: Value,
+    wall: i64,
+    mono: Instant,
+    elapsed: f64,
+    total_before: f64,
 }
 
 enum Queue {
@@ -65,8 +79,9 @@ pub(crate) trait Service: Send {
         id: i64,
         area: Option<i64>,
         platform: i64,
-    ) -> Result<Value, String>;
+    ) -> Result<(Value, Arc<dyn AccelerationMonitor>), String>;
     async fn stop_game(&mut self, id: i64) -> Result<(), String>;
+    fn set_owned_game(&mut self, id: Option<i64>);
     async fn claim(&mut self, id: &str, task: &Value) -> Result<Value, ApiError>;
     async fn draw(&mut self, id: &str) -> Result<Value, ApiError>;
     async fn anniversary_ipc(&mut self, command: &str, data: Value) -> Result<Value, ApiError>;
@@ -150,11 +165,14 @@ impl Service for Backend {
         id: i64,
         area: Option<i64>,
         platform: i64,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, Arc<dyn AccelerationMonitor>), String> {
         Backend::start_game(self, id, area, platform).await
     }
     async fn stop_game(&mut self, id: i64) -> Result<(), String> {
         Backend::stop_game(self, id).await
+    }
+    fn set_owned_game(&mut self, id: Option<i64>) {
+        Backend::set_owned_game(self, id);
     }
     async fn claim(&mut self, id: &str, task: &Value) -> Result<Value, ApiError> {
         Backend::claim(self, id, task).await
@@ -175,6 +193,8 @@ pub struct Engine {
     cached: StdMutex<Value>,
     app_settings: StdMutex<AppSettings>,
     shutdown_at: StdMutex<Option<i64>>,
+    #[cfg(test)]
+    shutdown_commands: StdMutex<Vec<&'static [&'static str]>>,
     run: Mutex<Value>,
     gate: Mutex<()>,
     operation: StdMutex<Option<String>>,
@@ -196,10 +216,10 @@ enum QueueAccess {
 }
 
 impl QueueAccess {
-    fn kind(self, now: i64) -> Option<&'static str> {
+    fn kind(self, now: i64, required_seconds: f64) -> Option<&'static str> {
         match self {
             Self::Member(expires_at) => (expires_at > now).then_some("member"),
-            Self::Free(access) => access.kind(now),
+            Self::Free(access) => access.kind(now, required_seconds),
         }
     }
 }
@@ -211,27 +231,37 @@ impl Drop for Operation<'_> {
     }
 }
 
+struct Busy<'a>(&'a AtomicBool);
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl Engine {
     pub async fn new(
-        service: Box<dyn Service>,
+        mut service: Box<dyn Service>,
         storage: Storage,
         port: u16,
     ) -> Result<Arc<Self>, String> {
         let saved = storage.read("run.json", json!({})).await?;
         let mut run = restore_run(saved)?;
+        service.set_owned_game(run["ownedGameId"].as_i64());
         if run["rewardHistoryReconciled"] != true {
-            let mut history = import_legacy_membership_history(
-                &storage.read_events().await?,
+            let events = storage.read_events().await?;
+            let history = import_legacy_membership_history(
+                &events,
                 run["results"].as_array().unwrap(),
                 run["durationHistory"].as_array().unwrap(),
-            )?;
+            );
             run["rewardHistoryReconciled"] = json!(true);
-            if !history.is_empty() {
+            let imported = !history.is_empty();
+            if imported {
                 let records = run["durationHistory"].as_array_mut().unwrap();
-                records.append(&mut history);
+                records.extend(history);
                 records.sort_by_key(|record| record["time"].as_i64().unwrap());
-                storage.write("run.json", &run).await?;
             }
+            storage.write("run.json", &run).await?;
         }
         let app_settings = serde_json::from_value(
             storage
@@ -243,6 +273,8 @@ impl Engine {
             cached: StdMutex::new(service.snapshot()),
             app_settings: StdMutex::new(app_settings),
             shutdown_at: StdMutex::new(None),
+            #[cfg(test)]
+            shutdown_commands: StdMutex::new(Vec::new()),
             service: Mutex::new(service),
             run: Mutex::new(run),
             gate: Mutex::new(()),
@@ -255,7 +287,7 @@ impl Engine {
             wake: Notify::new(),
             port: AtomicU16::new(port),
             tick: Duration::from_secs(5),
-            buffer: 5.0,
+            buffer: SETTLEMENT_SECONDS,
         }))
     }
     pub async fn snapshot(&self) -> Value {
@@ -268,7 +300,7 @@ impl Engine {
             now_ms(),
         );
         value["appSettings"] = json!(*self.app_settings.lock().unwrap());
-        value["shutdownAt"] = json!(*self.shutdown_at.lock().unwrap());
+        value["shutdownAt"] = json!(self.pending_shutdown());
         value["operation"] = json!(*self.operation.lock().unwrap());
         value["run"] = self.run.lock().await.clone();
         value["dataDir"] = json!(self.storage.dir().to_string_lossy());
@@ -278,16 +310,26 @@ impl Engine {
     pub fn close_behavior(&self) -> CloseBehavior {
         self.app_settings.lock().unwrap().close_behavior
     }
+    fn pending_shutdown(&self) -> Option<i64> {
+        let mut deadline = self.shutdown_at.lock().unwrap();
+        if deadline.is_some_and(|at| at <= now_ms()) {
+            *deadline = None;
+        }
+        *deadline
+    }
     pub fn has_operation(&self) -> bool {
         self.operation.lock().unwrap().is_some()
     }
     fn publish(&self, service: &dyn Service) {
         *self.cached.lock().unwrap() = service.snapshot();
     }
-    async fn change(&self, update: impl FnOnce(&mut Value)) -> Result<(), String> {
+    pub(crate) async fn change(&self, update: impl FnOnce(&mut Value)) -> Result<(), String> {
         let mut run = self.run.lock().await;
         let mut next = run.clone();
         update(&mut next);
+        self.commit_run(&mut run, next).await
+    }
+    async fn commit_run(&self, run: &mut Value, next: Value) -> Result<(), String> {
         // 写入失败时保留原内存状态，尤其不能提前忘记 pending 或加速归属。
         self.storage.write("run.json", &next).await?;
         *run = next;
@@ -296,19 +338,21 @@ impl Engine {
     pub(crate) async fn log(&self, message: impl Into<String>, level: &str) -> Result<(), String> {
         let event = json!({"time":now_ms(),"level":level,"message":message.into()});
         let mut run = self.run.lock().await;
-        let logs = run["logs"].as_array_mut().ok_or("运行日志格式无效")?;
+        let mut next = run.clone();
+        let logs = next["logs"].as_array_mut().unwrap();
         logs.push(event.clone());
         if logs.len() > 200 {
             logs.drain(..logs.len() - 200);
         }
         self.storage.log(&event).await?;
-        self.storage.write("run.json", &run).await
+        self.commit_run(&mut run, next).await
     }
     async fn assert_running(&self) -> Result<(), String> {
+        let run = self.run.lock().await;
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(STOPPED.to_owned());
         }
-        if self.run.lock().await["day"] != day_key(now_ms()) {
+        if run["day"] != day_key(now_ms()) {
             return Err("已跨过活动每日重置时间，请刷新活动后重新开始".to_owned());
         }
         Ok(())
@@ -338,11 +382,10 @@ impl Engine {
             return Ok(json!({"ok":true}));
         }
         if action == "cancel-shutdown" {
-            if self.shutdown_at.lock().unwrap().is_none() {
-                return Err("没有待取消的自动关机".to_owned());
+            if self.pending_shutdown().is_some() {
+                self.shutdown_command(&["/a"]).await?;
+                *self.shutdown_at.lock().unwrap() = None;
             }
-            shutdown_command(&["/a"]).await?;
-            *self.shutdown_at.lock().unwrap() = None;
             return Ok(json!({"ok":true}));
         }
         if self.busy.load(Ordering::SeqCst) {
@@ -352,6 +395,9 @@ impl Engine {
         let _operation = Operation(&self.operation);
         match action {
             "start" | "anniversary-start" => {
+                if self.pending_shutdown().is_some() {
+                    return Err("请先取消自动关机，再启动任务".to_owned());
+                }
                 let anniversary = action == "anniversary-start";
                 let auto_click = !anniversary && payload["autoClickTasks"] == true;
                 let queue = if anniversary {
@@ -403,49 +449,61 @@ impl Engine {
                 self.busy.store(true, Ordering::SeqCst);
                 let engine = Arc::clone(self);
                 *self.worker.lock().await = Some(tokio::spawn(async move {
-                    let completed = engine.run_worker(queue).await;
-                    drop(lease);
-                    if completed
-                        && !anniversary
-                        && !engine.cancelled.load(Ordering::SeqCst)
-                        && !engine.closing.load(Ordering::SeqCst)
-                        && engine
-                            .app_settings
-                            .lock()
-                            .unwrap()
-                            .shutdown_after_completion
-                    {
-                        let result: Result<(), String> = async {
-                            engine
-                                .log("本轮执行结束，准备在 30 秒后自动关机", "info")
-                                .await?;
-                            if engine.cancelled.load(Ordering::SeqCst)
-                                || engine.closing.load(Ordering::SeqCst)
-                                || !engine
-                                    .app_settings
-                                    .lock()
-                                    .unwrap()
-                                    .shutdown_after_completion
-                            {
-                                return Ok(());
+                    let _busy = Busy(&engine.busy);
+                    let work = async {
+                        let completed = engine.run_worker(queue).await;
+                        drop(lease);
+                        if completed
+                            && !anniversary
+                            && !engine.cancelled.load(Ordering::SeqCst)
+                            && !engine.closing.load(Ordering::SeqCst)
+                            && engine
+                                .app_settings
+                                .lock()
+                                .unwrap()
+                                .shutdown_after_completion
+                        {
+                            let result: Result<(), String> = async {
+                                engine
+                                    .log("本轮执行结束，准备在 30 秒后自动关机", "info")
+                                    .await?;
+                                if engine.cancelled.load(Ordering::SeqCst)
+                                    || engine.closing.load(Ordering::SeqCst)
+                                    || !engine
+                                        .app_settings
+                                        .lock()
+                                        .unwrap()
+                                        .shutdown_after_completion
+                                {
+                                    return Ok(());
+                                }
+                                let shutdown_at = now_ms() + 30_000;
+                                engine.shutdown_command(&["/s", "/t", "30"]).await?;
+                                *engine.shutdown_at.lock().unwrap() = Some(shutdown_at);
+                                Ok(())
                             }
-                            let shutdown_at = now_ms() + 30_000;
-                            shutdown_command(&["/s", "/t", "30"]).await?;
-                            *engine.shutdown_at.lock().unwrap() = Some(shutdown_at);
-                            Ok(())
+                            .await;
+                            if let Err(error) = result {
+                                let _ = engine
+                                    .change(|r| {
+                                        r["status"] = json!("error");
+                                        r["message"] = json!(format!("自动关机失败：{error}"));
+                                    })
+                                    .await;
+                                let _ = engine.log(format!("自动关机失败：{error}"), "error").await;
+                            }
                         }
-                        .await;
-                        if let Err(error) = result {
-                            let _ = engine
-                                .change(|r| {
-                                    r["status"] = json!("error");
-                                    r["message"] = json!(format!("自动关机失败：{error}"));
-                                })
-                                .await;
-                            let _ = engine.log(format!("自动关机失败：{error}"), "error").await;
+                    };
+                    if AssertUnwindSafe(work).catch_unwind().await.is_err() {
+                        let mut run = engine.run.lock().await;
+                        run["status"] = json!("error");
+                        run["group"] = Value::Null;
+                        run["message"] = json!("任务队列异常中断，请检查加速状态和待核对记录");
+                        if let Err(error) = engine.storage.write("run.json", &run).await {
+                            run["message"] =
+                                json!(format!("任务队列异常中断，保存执行状态失败：{error}"));
                         }
                     }
-                    engine.busy.store(false, Ordering::SeqCst);
                 }));
                 Ok(json!({"ok":true}))
             }
@@ -463,6 +521,29 @@ impl Engine {
                     return Err("没有记录到由工具启动的加速".to_owned());
                 }
                 self.stop_owned().await?;
+                Ok(json!({"ok":true}))
+            }
+            "release-owned" => {
+                if payload["confirmed"] != true {
+                    return Err("请先确认已在客户端停止加速".into());
+                }
+                let id = payload["gameId"]
+                    .as_i64()
+                    .filter(|id| *id > 0)
+                    .ok_or("游戏编号无效")?;
+                if self.run.lock().await["ownedGameId"] != id {
+                    return Err("遗留加速记录已变化，请重新核对".into());
+                }
+                self.change(|r| {
+                    r["ownedGameId"] = Value::Null;
+                    r["cleanupError"] = Value::Null;
+                    if r["pending"].is_null() {
+                        r["status"] = json!("stopped");
+                        r["message"] = json!(format!("已手动确认游戏 {id} 的加速已停止"));
+                    }
+                })
+                .await?;
+                self.service.lock().await.set_owned_game(None);
                 Ok(json!({"ok":true}))
             }
             _ => {
@@ -601,6 +682,8 @@ impl Engine {
 
     async fn begin_run(&self, plan: Value, message: &str) -> Result<RunStart, String> {
         self.assert_running().await?;
+        let expires_at = self.read_queue_membership().await?;
+        self.assert_running().await?;
         self.change(|r| {
             r["status"] = json!("running");
             r["plan"] = plan;
@@ -610,7 +693,7 @@ impl Engine {
         let run = self.run.lock().await;
         Ok(RunStart {
             time: run["startedAt"].as_i64().unwrap_or_else(now_ms),
-            expires_at: self.cached.lock().unwrap()["membership"]["expiresAt"].as_i64(),
+            expires_at,
             result_count: run["results"].as_array().unwrap().len(),
         })
     }
@@ -657,10 +740,13 @@ impl Engine {
             .await?;
         // 已经可以领取的任务和现有抽奖次数不需要加速，也可能发放会员时长。
         let mut pending = Vec::new();
+        let mut completed = true;
         for group in groups {
-            let tasks = self.prepare_group(group).await?;
+            let (tasks, verified) = self.prepare_group(group).await?;
+            completed &= verified;
             if !tasks.is_empty() {
                 let mut group = group.clone();
+                group["seconds"] = json!(group_seconds(&tasks));
                 group["tasks"] = json!(tasks);
                 pending.push(group);
             }
@@ -689,7 +775,7 @@ impl Engine {
             }
             self.draw_tickets(id, activity).await?;
         }
-        let completed = self.execute_pending(&mut pending, click_tasks).await?;
+        completed &= self.execute_pending(&mut pending, click_tasks).await?;
         let message = if pending.is_empty() {
             "本轮执行结束，请查看任务与奖品记录".to_owned()
         } else {
@@ -742,12 +828,14 @@ impl Engine {
             r["group"] = Value::Null;
             if let Some(s) = start {
                 let results = &r["results"].as_array().unwrap()[s.result_count..];
-                let (seconds, summary) = if end.is_some() {
-                    let seconds = membership_earned_seconds(s.time, s.expires_at, end);
+                let valid_before = s.expires_at.filter(|before| *before > s.time);
+                let (seconds, summary) = if let (Some(before), Some(after)) = (valid_before, end) {
+                    let seconds = membership_earned_seconds(before, after);
+                    let duration = membership_duration(seconds);
                     let text = if status == "completed" {
-                        membership_completion_message(seconds)
+                        format!("活动完成！你本次运行共获得 {duration}会员时长")
                     } else {
-                        format!("会员增加 {} 小时", seconds / 3600)
+                        format!("会员增加 {duration}")
                     };
                     (seconds, text)
                 } else {
@@ -822,11 +910,12 @@ impl Engine {
         pending: &mut Vec<Value>,
         mut click_tasks: VecDeque<Value>,
     ) -> Result<bool, String> {
-        if pending.is_empty() {
-            return Ok(true);
-        }
         let mut completed = true;
-        let mut membership = self.queue_membership().await?;
+        let mut membership = if pending.is_empty() {
+            None
+        } else {
+            self.queue_membership().await?
+        };
         let mut catalog = None;
         let mut access_by_game = HashMap::new();
         while !pending.is_empty() {
@@ -892,7 +981,8 @@ impl Engine {
                 let mut limited = None;
                 for (index, group) in pending.iter().enumerate() {
                     let access = access_by_game[&group_game(group)?];
-                    match access.kind(now) {
+                    let required = group["seconds"].as_f64().unwrap() + self.buffer;
+                    match access.kind(now, required) {
                         Some("limited-free") => {
                             limited = Some((index, QueueAccess::Free(access)));
                             break;
@@ -906,12 +996,15 @@ impl Engine {
                 limited.or(free)
             };
             let Some((index, access)) = choice else { break };
-            let group = &pending[index];
-            let tasks = self.prepare_group(group).await?;
+            let group = &mut pending[index];
+            let (tasks, verified) = self.prepare_group(group).await?;
+            completed &= verified;
             if !tasks.is_empty() {
-                let Some(kind) = access.kind(now_ms()) else {
+                let seconds = group_seconds(&tasks);
+                group["seconds"] = json!(seconds);
+                let Some(kind) = access.kind(now_ms(), seconds + self.buffer) else {
                     // 刷新任务状态期间权益可能已经到期，重新排队而不是强行启动。
-                    pending[index]["tasks"] = json!(tasks);
+                    group["tasks"] = json!(tasks);
                     continue;
                 };
                 completed &= self
@@ -929,9 +1022,15 @@ impl Engine {
             }
         }
         for group in pending {
+            let reason = match access_by_game[&group_game(group)?] {
+                FreeAccess::Limited { start, end } if (start..end).contains(&now_ms()) => {
+                    "限免剩余时间不足以完成任务和结算"
+                }
+                _ => "无已确认有效的会员时长或免费资格",
+            };
             self.log(
                 format!(
-                    "{} 暂未执行：无已确认有效的会员时长或免费资格",
+                    "{} 暂未执行：{reason}",
                     group["gameName"].as_str().unwrap_or("游戏")
                 ),
                 "warn",
@@ -952,8 +1051,9 @@ impl Engine {
         Ok(completed)
     }
 
-    async fn prepare_group(&self, group: &Value) -> Result<Vec<Value>, String> {
+    async fn prepare_group(&self, group: &Value) -> Result<(Vec<Value>, bool), String> {
         let mut pending = Vec::new();
+        let mut verified = true;
         for task in group["tasks"].as_array().ok_or("任务组格式无效")? {
             self.assert_running().await?;
             let id = text(task, "activityId")?;
@@ -966,6 +1066,7 @@ impl Engine {
                     if crate::domain::mobile_task_reason(t).is_some()
                         || crate::domain::mobile_task_reason(task).is_some() =>
                 {
+                    verified = false;
                     self.log(
                         format!("跳过手机端任务：{}", t["title"].as_str().unwrap_or("")),
                         "warn",
@@ -980,6 +1081,7 @@ impl Engine {
                     pending.push(task.clone())
                 }
                 _ => {
+                    verified = false;
                     self.log(
                         format!("任务状态已变化：{}", task["title"].as_str().unwrap_or("")),
                         "warn",
@@ -988,7 +1090,7 @@ impl Engine {
                 }
             }
         }
-        Ok(pending)
+        Ok((pending, verified))
     }
 
     async fn execute_group(
@@ -998,17 +1100,6 @@ impl Engine {
         kind: &str,
         click_tasks: &mut VecDeque<Value>,
     ) -> Result<bool, String> {
-        self.assert_running().await?;
-        let (id, _) = group_game(group)?;
-        self.change(|r| {
-            let mut active = group.clone();
-            active["tasks"] = json!(pending);
-            active["access"] = json!(kind);
-            r["group"] = active;
-            r["elapsed"] = json!(0);
-            r["ownedGameId"] = json!(id);
-        })
-        .await?;
         let result = self.accelerate(group, pending, kind, click_tasks).await;
         // 无论开始、领取还是计时失败，都仅清理本工具记录的游戏。
         self.stop_owned().await?;
@@ -1055,74 +1146,124 @@ impl Engine {
             "info",
         )
         .await?;
-        let mut previous = self
-            .service
-            .lock()
-            .await
-            .start_game(id, group["areaId"].as_i64(), platform)
-            .await?;
+        self.change(|r| {
+            let mut active = group.clone();
+            active["tasks"] = json!(pending);
+            active["access"] = json!(kind);
+            r["group"] = active;
+            r["elapsed"] = json!(0);
+            r["ownedGameId"] = json!(id);
+        })
+        .await?;
+        let (previous, monitor) = {
+            let mut service = self.service.lock().await;
+            self.assert_running().await?;
+            service
+                .start_game(id, group["areaId"].as_i64(), platform)
+                .await?
+        };
         let area = group["areaId"]
             .as_i64()
             .or_else(|| previous["areaId"].as_i64());
         if !crate::domain::acceleration_matches(&previous, id, platform, area) {
             return Err("客户端返回的加速游戏、平台或区服与任务不符".to_owned());
         }
-        let mut wall = now_ms();
-        let mut mono = Instant::now();
-        let mut elapsed = 0.0;
-        let total_before = self.run.lock().await["acceleratedSecondsTotal"]
-            .as_f64()
-            .unwrap_or(0.0);
+        let mut clock = AccelerationClock {
+            monitor,
+            id,
+            platform,
+            area,
+            previous,
+            wall: now_ms(),
+            mono: Instant::now(),
+            elapsed: 0.0,
+            total_before: self.run.lock().await["acceleratedSecondsTotal"]
+                .as_f64()
+                .unwrap(),
+        };
         let mut completed = true;
         while !pending.is_empty() {
             self.assert_running().await?;
-            // 每完成一项点击任务就核对加速状态，避免整批抽奖阻塞计时。
             if let Some(task) = click_tasks.pop_front() {
-                completed &= self.collect_during_acceleration(&task).await?;
+                completed &= self.collect_during_acceleration(&task, &mut clock).await?;
             } else {
-                tokio::select! { _ = tokio::time::sleep(self.tick) => {}, _ = self.wake.notified() => {} }
+                tokio::select! { _ = tokio::time::sleep(self.tick.saturating_sub(clock.mono.elapsed())) => {}, _ = self.wake.notified() => {} }
             }
-            self.assert_running().await?;
-            let current = self.service.lock().await.status().await?;
-            let next_wall = now_ms();
-            let next_mono = Instant::now();
-            if !crate::domain::acceleration_matches(&current, id, platform, area) {
-                return Err("加速中断或游戏、平台、区服已切换，停止累计时间".to_owned());
-            }
-            elapsed += valid_interval(
-                &previous,
-                &current,
-                (next_wall - wall) as f64,
-                next_mono.duration_since(mono).as_secs_f64() * 1000.0,
-                id,
-                15000.0_f64.max(self.tick.as_secs_f64() * 2000.0),
-            );
-            wall = next_wall;
-            mono = next_mono;
-            previous = current;
-            self.change(|r| {
-                r["elapsed"] = json!(elapsed);
-                r["acceleratedSecondsTotal"] = json!(total_before + elapsed);
-            })
-            .await?;
+            self.sample_acceleration(&mut clock).await?;
             for i in (0..pending.len()).rev() {
-                if elapsed < pending[i]["seconds"].as_f64().ok_or("任务时长无效")? + self.buffer
+                if clock.elapsed
+                    < pending[i]["seconds"].as_f64().ok_or("任务时长无效")? + self.buffer
                 {
                     continue;
                 }
                 if group["anniversary"] != true {
-                    completed &= self.collect_during_acceleration(&pending[i]).await?;
+                    completed &= self
+                        .collect_during_acceleration(&pending[i], &mut clock)
+                        .await?;
                 }
                 pending.remove(i);
             }
         }
         Ok(completed)
     }
-    async fn collect_during_acceleration(&self, task: &Value) -> Result<bool, String> {
-        let Err(error) = self.collect(task).await else {
+    async fn sample_acceleration(&self, clock: &mut AccelerationClock) -> Result<(), String> {
+        self.assert_running().await?;
+        let current = clock.monitor.read().await?;
+        let wall = now_ms();
+        let mono = Instant::now();
+        if !crate::domain::acceleration_matches(&current, clock.id, clock.platform, clock.area) {
+            return Err("加速中断或游戏、平台、区服已切换，停止累计时间".to_owned());
+        }
+        clock.elapsed += valid_interval(
+            &clock.previous,
+            &current,
+            (wall - clock.wall) as f64,
+            mono.duration_since(clock.mono).as_secs_f64() * 1000.0,
+            clock.id,
+            15000.0_f64.max(self.tick.as_secs_f64() * 2000.0),
+        );
+        clock.wall = wall;
+        clock.mono = mono;
+        clock.previous = current;
+        self.change(|r| {
+            r["elapsed"] = json!(clock.elapsed);
+            r["acceleratedSecondsTotal"] = json!(clock.total_before + clock.elapsed);
+        })
+        .await
+    }
+    async fn collect_during_acceleration(
+        &self,
+        task: &Value,
+        clock: &mut AccelerationClock,
+    ) -> Result<bool, String> {
+        // 采样独立于活动请求。停止时仍等已发出的请求完成核对，不能丢弃领取或抽奖的 future。
+        let done = Notify::new();
+        let collect = async {
+            let result = self.collect(task).await;
+            done.notify_one();
+            result
+        };
+        let monitor = async {
+            loop {
+                tokio::select! {
+                    _ = done.notified() => return Ok(()),
+                    _ = tokio::time::sleep(self.tick.saturating_sub(clock.mono.elapsed())) => {}
+                }
+                if let Err(error) = self.sample_acceleration(clock).await {
+                    self.cancelled.store(true, Ordering::SeqCst);
+                    return Err(error);
+                }
+            }
+        };
+        let (result, monitored) = tokio::join!(collect, monitor);
+        if result.is_err() && !self.run.lock().await["pending"].is_null() {
+            return result.map(|_| true);
+        }
+        monitored?;
+        let Err(error) = result else {
             return Ok(true);
         };
-        if !self.run.lock().await["pending"].is_null() || self.assert_running().await.is_err() {
+        if self.assert_running().await.is_err() {
             return Err(error);
         }
         self.log(
@@ -1137,6 +1278,7 @@ impl Engine {
     }
     async fn mutation(&self, operation: Mutation, ids: Value) -> Result<Value, String> {
         self.assert_running().await?;
+        let id = text(&ids, "activityId")?;
         let kind = match operation {
             Mutation::Claim => "claim",
             Mutation::Draw => "draw",
@@ -1150,11 +1292,17 @@ impl Engine {
             if !run["pending"].is_null() {
                 return Err("存在结果待核对的操作，请先核对记录".to_owned());
             }
-            run["pending"] = marker;
-            self.storage.write("run.json", &run).await?;
+            let mut next = run.clone();
+            next["pending"] = marker;
+            self.commit_run(&mut run, next).await?;
         }
-        let id = text(&ids, "activityId")?;
         let mut service = self.service.lock().await;
+        // 写盘或等待客户端期间可能已经停止。此时请求尚未发出，可以安全清除标记。
+        if let Err(error) = self.assert_running().await {
+            drop(service);
+            self.change(|run| run["pending"] = Value::Null).await?;
+            return Err(error);
+        }
         let result = match operation {
             Mutation::Claim => service.claim(id, &ids["taskId"]).await,
             Mutation::Draw => service.draw(id).await,
@@ -1162,7 +1310,6 @@ impl Engine {
         };
         self.publish(service.as_ref());
         drop(service);
-        let mut run = self.run.lock().await;
         match result {
             Ok(value) => {
                 if kind == "draw" {
@@ -1171,22 +1318,15 @@ impl Engine {
                     record["inventoryDetailId"] = value["inventoryDetailId"].clone();
                     record["prizeName"] = json!(prize_name(&value));
                     record["result"] = value.clone();
-                    run["results"]
-                        .as_array_mut()
-                        .ok_or("奖品记录格式无效")?
-                        .push(record);
+                    self.change(|run| run["results"].as_array_mut().unwrap().push(record))
+                        .await?;
                 }
-                // HTTP 成功不等于状态核验完成；后续详情、日志或刷新失败时仍须保留标记。
-                // collect/draw_tickets 核验服务器状态后才清除此标记。
-                self.storage.write("run.json", &run).await?;
+                // 调用方核验服务端状态后才清除 pending。
                 Ok(value)
             }
             Err(error) => {
                 if error.definitive {
-                    let mut next = run.clone();
-                    next["pending"] = Value::Null;
-                    self.storage.write("run.json", &next).await?;
-                    *run = next;
+                    self.change(|run| run["pending"] = Value::Null).await?;
                 }
                 Err(error.message)
             }
@@ -1217,6 +1357,7 @@ impl Engine {
             if current["status"] != 1 && current["status"] != 2 {
                 return Err("任务状态已变化，请重新扫描".to_owned());
             }
+            let before_tickets = tickets(&activity)?;
             self.mutation(
                 Mutation::Claim,
                 json!({"activityId":id,"taskId":task["taskId"]}),
@@ -1230,7 +1371,7 @@ impl Engine {
             let confirmed = activity["tasks"]
                 .as_array()
                 .and_then(|ts| ts.iter().find(|t| t["id"] == task["taskId"]));
-            if !claim_confirmed(confirmed, &current, &activity) {
+            if !claim_confirmed(confirmed, &current, before_tickets, tickets(&activity)?) {
                 self.change(|r| r["pending"] = json!({"kind":"claim-reconcile","activityId":id,"taskId":task["taskId"],"startedAt":now_ms()})).await?;
                 return Err(format!(
                     "「{name}」的「{title}」领取后状态未更新，已暂停，请到官方页面核对"
@@ -1313,31 +1454,42 @@ impl Engine {
         }
         Ok(())
     }
-}
 
-async fn shutdown_command(args: &[&str]) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let system_root = std::env::var_os("SystemRoot").ok_or("无法定位 Windows 系统目录")?;
-        let output = tokio::process::Command::new(
-            std::path::PathBuf::from(system_root).join("System32/shutdown.exe"),
-        )
-        .args(args)
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-        .output()
-        .await
-        .map_err(|e| format!("调用 shutdown.exe 失败：{e}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "shutdown.exe 返回 {}：{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+    async fn shutdown_command(&self, args: &'static [&'static str]) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            self.shutdown_commands.lock().unwrap().push(args);
+            Ok(())
         }
-        Ok(())
+        #[cfg(all(windows, not(test)))]
+        {
+            let system_root = std::env::var_os("SystemRoot").ok_or("无法定位 Windows 系统目录")?;
+            let output = tokio::process::Command::new(
+                std::path::PathBuf::from(system_root).join("System32/shutdown.exe"),
+            )
+            .args(args)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .output()
+            .await
+            .map_err(|e| format!("调用 shutdown.exe 失败：{e}"))?;
+            if args == ["/a"]
+                && output.status.code()
+                    == Some(windows_sys::Win32::Foundation::ERROR_NO_SHUTDOWN_IN_PROGRESS as i32)
+            {
+                return Ok(());
+            }
+            if !output.status.success() {
+                return Err(format!(
+                    "shutdown.exe 返回 {}：{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(all(not(windows), not(test)))]
+        Err("自动关机仅支持 Windows".into())
     }
-    #[cfg(not(windows))]
-    Err("自动关机仅支持 Windows".into())
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -1346,6 +1498,13 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("参数 {key} 无效"))
 }
+fn group_seconds(tasks: &[Value]) -> f64 {
+    tasks
+        .iter()
+        .map(|task| task["seconds"].as_f64().unwrap())
+        .fold(0.0, f64::max)
+}
+
 fn group_game(group: &Value) -> Result<(i64, i64), String> {
     let id = group["gameId"].as_i64().ok_or("游戏编号无效")?;
     let platform = group["platformId"]
@@ -1372,26 +1531,21 @@ fn check_activity(activity: &Value) -> Result<(), String> {
     }
     Ok(())
 }
-fn claim_confirmed(confirmed: Option<&Value>, previous: &Value, activity: &Value) -> bool {
+fn claim_confirmed(
+    confirmed: Option<&Value>,
+    previous: &Value,
+    before_tickets: u64,
+    after_tickets: u64,
+) -> bool {
     let Some(confirmed) = confirmed else {
         return false;
     };
-    if confirmed["status"] == 3 {
-        return true;
-    }
-    // 与旧 runner 保持一致：任务完成计数增长，或服务器已经发放抽奖次数，均视为已接受。
-    // 字段缺失时 JavaScript 的 undefined 比较为 false，不能擅自当作零。
-    let finish_not_increased = match (
-        confirmed["finishCount"].as_f64(),
-        previous["finishCount"].as_f64(),
-    ) {
-        (Some(next), Some(before)) => next <= before,
-        _ => false,
-    };
-    let tickets_empty = activity["tickets"]
-        .as_f64()
-        .is_some_and(|tickets| tickets <= 0.0);
-    !finish_not_increased || !tickets_empty
+    confirmed["status"] == 3
+        || after_tickets > before_tickets
+        || previous["finishCount"]
+            .as_u64()
+            .zip(confirmed["finishCount"].as_u64())
+            .is_some_and(|(before, after)| after > before)
 }
 
 fn prize_name(value: &Value) -> &str {
@@ -1400,30 +1554,25 @@ fn prize_name(value: &Value) -> &str {
         .find_map(|key| value[key].as_str().filter(|s| !s.is_empty()))
         .unwrap_or("")
 }
-fn membership_completion_message(seconds: i64) -> String {
-    let hours = seconds / 3600;
-    if hours < 24 {
-        return format!("活动完成！你本次运行共获得 {hours} 小时会员时长");
+fn membership_duration(seconds: i64) -> String {
+    if seconds == 0 {
+        return "0 小时".to_owned();
     }
-    format!(
-        "活动完成！你本次运行共获得 {} 天 {} 小时会员时长",
-        hours / 24,
-        hours % 24
-    )
+    [
+        (seconds / 86_400, "天"),
+        (seconds / 3600 % 24, "小时"),
+        (seconds / 60 % 60, "分钟"),
+        (seconds % 60, "秒"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, unit)| format!("{count} {unit}"))
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
-fn membership_earned_seconds(
-    started_at: i64,
-    membership_at_start: Option<i64>,
-    membership_at_end: Option<i64>,
-) -> i64 {
-    let baseline = membership_at_start
-        .filter(|expires_at| *expires_at > started_at)
-        .unwrap_or(started_at);
-    let hours = membership_at_end
-        .map(|expires_at| expires_at.saturating_sub(baseline).max(0) / 3_600_000)
-        .unwrap_or(0);
-    hours * 3600
+fn membership_earned_seconds(before: i64, after: i64) -> i64 {
+    after.saturating_sub(before).max(0).saturating_add(500) / 1000
 }
 
 fn membership_prize_seconds(result: &Value) -> Option<i64> {
@@ -1474,25 +1623,20 @@ fn import_legacy_membership_history(
     events: &[u8],
     results: &[Value],
     existing: &[Value],
-) -> Result<Vec<Value>, String> {
+) -> Vec<Value> {
     let prefix = "活动完成！你本次运行共获得 ";
     let suffix = " 小时会员时长";
     let mut history = Vec::new();
     let mut started = None;
     let mut gaps = Vec::new();
-    for (index, line) in events.split(|&byte| byte == b'\n').enumerate() {
+    for line in events.split(|&byte| byte == b'\n') {
         if line.is_empty() || line == b"\r" {
             continue;
         }
-        let event: Value = match serde_json::from_slice(line) {
-            Ok(event) => event,
-            Err(error) if existing.is_empty() => {
-                return Err(format!("读取旧时长日志第 {} 行失败：{error}", index + 1))
-            }
-            Err(_) => {
-                started = None;
-                continue;
-            }
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            // 日志可能在断电时只写入半行，不能跨过损坏的记录推断轮次。
+            started = None;
+            continue;
         };
         let Some(message) = event["message"].as_str() else {
             continue;
@@ -1585,7 +1729,7 @@ fn import_legacy_membership_history(
             }));
         }
     }
-    Ok(history)
+    history
 }
 
 fn restore_run(saved: Value) -> Result<Value, String> {
@@ -1597,6 +1741,18 @@ fn restore_run(saved: Value) -> Result<Value, String> {
     run.as_object_mut()
         .unwrap()
         .extend(saved.as_object().unwrap().clone());
+    if !run["ownedGameId"].is_null() {
+        let id = crate::backend::positive_integer(&run["ownedGameId"])
+            .or_else(|| {
+                run["ownedGameId"]
+                    .as_str()?
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|id| *id > 0)
+            })
+            .ok_or("运行记录的遗留游戏编号无效，请检查 run.json 中的 ownedGameId")?;
+        run["ownedGameId"] = json!(id);
+    }
     if !run["logs"].is_array() || !run["results"].is_array() || !run["durationHistory"].is_array() {
         return Err("运行记录的日志、奖品或时长格式无效".to_owned());
     }
@@ -1634,46 +1790,18 @@ mod tests {
     #[test]
     fn completion_message_reports_only_confirmed_membership_extension() {
         let started_at = 1_000_000;
-        assert_eq!(
-            membership_completion_message(membership_earned_seconds(
-                started_at,
-                Some(started_at + 10 * 86_400_000),
-                Some(started_at + 12 * 86_400_000 + 3_600_000),
-            )),
-            "活动完成！你本次运行共获得 2 天 1 小时会员时长"
-        );
-        assert_eq!(
-            membership_earned_seconds(
-                started_at,
-                Some(started_at + 10 * 86_400_000),
-                Some(started_at + 12 * 86_400_000 + 3_600_000),
-            ),
-            49 * 3600
-        );
-        assert_eq!(
-            membership_completion_message(membership_earned_seconds(
-                started_at,
-                None,
-                Some(started_at + 3_600_000 - 1)
-            )),
-            "活动完成！你本次运行共获得 0 小时会员时长"
-        );
-        assert_eq!(
-            membership_completion_message(membership_earned_seconds(
-                started_at,
-                None,
-                Some(started_at + 23 * 3_600_000)
-            )),
-            "活动完成！你本次运行共获得 23 小时会员时长"
-        );
-        assert_eq!(
-            membership_completion_message(membership_earned_seconds(
-                started_at,
-                Some(started_at),
-                None
-            )),
-            "活动完成！你本次运行共获得 0 小时会员时长"
-        );
+        let before = started_at + 10 * 86_400_000;
+        for (delta, expected, text) in [
+            (49 * 3_600_000, 49 * 3600, "2 天 1 小时"),
+            (3_599_999, 3600, "1 小时"),
+            (1_800_000, 1800, "30 分钟"),
+            (5_400_000, 5400, "1 小时 30 分钟"),
+            (-1_000, 0, "0 小时"),
+        ] {
+            let seconds = membership_earned_seconds(before, before + delta);
+            assert_eq!(seconds, expected);
+            assert_eq!(membership_duration(seconds), text);
+        }
     }
 
     #[test]
@@ -1685,14 +1813,11 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(
-            Value::Array(
-                import_legacy_membership_history(
-                    events.as_bytes(),
-                    &[json!({"time":1_767_000_000_300_i64,"prizeName":"全平台会员99小时"})],
-                    &[],
-                )
-                .unwrap()
-            ),
+            Value::Array(import_legacy_membership_history(
+                events.as_bytes(),
+                &[json!({"time":1_767_000_000_300_i64,"prizeName":"全平台会员99小时"})],
+                &[],
+            )),
             json!([
                 {"time":1_767_000_000_000_i64,"membershipSeconds":49 * 3600,"accelerationSeconds":null},
                 {"time":1_767_000_000_200_i64,"membershipSeconds":0,"accelerationSeconds":null}
@@ -1710,7 +1835,7 @@ mod tests {
             json!({"time":1_767_000_000_400_i64,"prizeName":"全平台会员3小时","detail":{"grantStatus":0}}),
         ];
         assert_eq!(
-            Value::Array(import_legacy_membership_history(b"", &results, &[]).unwrap()),
+            Value::Array(import_legacy_membership_history(b"", &results, &[])),
             json!([
                 {"time":1_767_000_000_000_i64,"membershipSeconds":10_800,"accelerationSeconds":null},
                 {"time":1_767_000_000_100_i64,"membershipSeconds":10_800,"accelerationSeconds":null}
@@ -1787,6 +1912,18 @@ mod tests {
         assert_eq!(std::fs::read(log_path).unwrap(), events);
     }
 
+    #[tokio::test]
+    async fn persists_empty_legacy_history_reconciliation() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        let mock = Mock::new(3, 0);
+        Engine::new(Box::new(MockService(mock)), storage.clone(), 0)
+            .await
+            .unwrap();
+        let saved = storage.read("run.json", Value::Null).await.unwrap();
+        assert_eq!(saved["rewardHistoryReconciled"], true);
+    }
+
     #[test]
     fn execution_dates_match_planner_numeric_string_semantics() {
         let now = now_ms();
@@ -1828,6 +1965,11 @@ mod tests {
         assert_eq!(restored["acceleratedSecondsTotal"], 12.5);
         assert_eq!(restored["ownedGameId"], 42);
         assert_eq!(
+            restore_run(json!({"ownedGameId":"42"})).unwrap()["ownedGameId"],
+            42
+        );
+        assert!(restore_run(json!({"ownedGameId":42.5})).is_err());
+        assert_eq!(
             restored["message"],
             "上次运行中断；重新运行会核对服务器状态，并从零保守计时。"
         );
@@ -1843,35 +1985,27 @@ mod tests {
     }
 
     #[test]
-    fn claim_confirmation_keeps_ticket_increment_compatibility() {
+    fn claim_requires_claimed_status_or_a_verified_increase() {
         let previous = json!({"finishCount":1});
         let confirmed = json!({"status":2,"finishCount":1});
-        assert!(claim_confirmed(
-            Some(&confirmed),
-            &previous,
-            &json!({"tickets":1})
-        ));
-        assert!(!claim_confirmed(
-            Some(&confirmed),
-            &previous,
-            &json!({"tickets":0})
-        ));
+        assert!(claim_confirmed(Some(&confirmed), &previous, 1, 2));
+        assert!(!claim_confirmed(Some(&confirmed), &previous, 1, 1));
+        assert!(!claim_confirmed(Some(&confirmed), &previous, 2, 1));
+        assert!(!claim_confirmed(Some(&confirmed), &json!({}), 0, 0));
         assert!(claim_confirmed(
             Some(&json!({"status":2,"finishCount":2})),
             &previous,
-            &json!({"tickets":0})
+            0,
+            0
         ));
-        assert!(claim_confirmed(
-            Some(&json!({"status":3,"finishCount":1})),
-            &previous,
-            &json!({"tickets":0})
-        ));
-        assert!(claim_confirmed(
+        assert!(claim_confirmed(Some(&json!({"status":3})), &previous, 0, 0));
+        assert!(!claim_confirmed(
             Some(&json!({"status":2})),
             &json!({}),
-            &json!({"tickets":0})
+            0,
+            0
         ));
-        assert!(!claim_confirmed(None, &previous, &json!({"tickets":1})));
+        assert!(!claim_confirmed(None, &previous, 0, 1));
     }
 
     struct Fixture {
@@ -1889,6 +2023,7 @@ mod tests {
         claim_error: Option<ApiError>,
         claim_error_task: Option<Value>,
         draw_error: Option<ApiError>,
+        prize_detail: Option<Result<Value, String>>,
         refresh_after_claim_fails: bool,
         unchanged_tickets: bool,
         stop_failures: usize,
@@ -1899,6 +2034,7 @@ mod tests {
     struct Mock {
         data: StdMutex<Fixture>,
         hold_claim: AtomicBool,
+        panic_on_claim: AtomicBool,
         claim_entered: Notify,
         claim_release: Notify,
         hold_action: AtomicBool,
@@ -1926,6 +2062,7 @@ mod tests {
                     claim_error: None,
                     claim_error_task: None,
                     draw_error: None,
+                    prize_detail: None,
                     refresh_after_claim_fails: false,
                     unchanged_tickets: false,
                     stop_failures: 0,
@@ -1933,6 +2070,7 @@ mod tests {
                     authenticated: false,
                 }),
                 hold_claim: AtomicBool::new(false),
+                panic_on_claim: AtomicBool::new(false),
                 claim_entered: Notify::new(),
                 claim_release: Notify::new(),
                 hold_action: AtomicBool::new(false),
@@ -1947,6 +2085,15 @@ mod tests {
 
     // 纯内存 Service：不创建调试连接，不调用真实领奖接口。
     struct MockService(Arc<Mock>);
+    #[async_trait]
+    impl AccelerationMonitor for Mock {
+        async fn read(&self) -> Result<Value, String> {
+            let data = self.data.lock().unwrap();
+            let mut status = data.acceleration.clone();
+            status["active"] = json!(data.active);
+            Ok(status)
+        }
+    }
     #[async_trait]
     impl Service for MockService {
         fn snapshot(&self) -> Value {
@@ -2015,10 +2162,7 @@ mod tests {
             })
         }
         async fn status(&mut self) -> Result<Value, String> {
-            let data = self.0.data.lock().unwrap();
-            let mut status = data.acceleration.clone();
-            status["active"] = json!(data.active);
-            Ok(status)
+            self.0.read().await
         }
         async fn refresh_membership(&mut self) -> Result<Value, String> {
             let mut data = self.0.data.lock().unwrap();
@@ -2050,14 +2194,14 @@ mod tests {
             id: i64,
             area: Option<i64>,
             platform: i64,
-        ) -> Result<Value, String> {
+        ) -> Result<(Value, Arc<dyn AccelerationMonitor>), String> {
             let mut data = self.0.data.lock().unwrap();
             data.events.push("start".to_owned());
             data.starts.push((id, area, platform));
             data.active = true;
             data.acceleration =
                 json!({"active":true,"gameId":id,"areaId":area,"platformId":platform});
-            Ok(data.acceleration.clone())
+            Ok((data.acceleration.clone(), self.0.clone()))
         }
         async fn stop_game(&mut self, _id: i64) -> Result<(), String> {
             let mut data = self.0.data.lock().unwrap();
@@ -2069,6 +2213,7 @@ mod tests {
             data.active = false;
             Ok(())
         }
+        fn set_owned_game(&mut self, _: Option<i64>) {}
         async fn claim(&mut self, id: &str, task: &Value) -> Result<Value, ApiError> {
             {
                 let mut data = self.0.data.lock().unwrap();
@@ -2076,6 +2221,10 @@ mod tests {
                 data.claims.push((id.to_owned(), task.clone()));
             }
             self.0.claim_entered.notify_one();
+            assert!(
+                !self.0.panic_on_claim.load(Ordering::SeqCst),
+                "模拟任务异常"
+            );
             if self.0.hold_claim.load(Ordering::SeqCst) {
                 self.0.claim_release.notified().await;
             }
@@ -2112,11 +2261,17 @@ mod tests {
                     data.membership["expiresAt"] = json!(end);
                 }
             }
-            // 不返回 inventoryDetailId，测试不需要等待奖品详情延迟。
+            if data.prize_detail.is_some() {
+                return Ok(json!({"rightsName":"测试奖品", "inventoryDetailId":"0042"}));
+            }
             Ok(json!({"rightsName":"测试奖品"}))
         }
-        async fn prize(&mut self, _id: &str, _inventory: &Value) -> Result<Value, String> {
-            panic!("本夹具不应请求奖品详情")
+        async fn prize(&mut self, id: &str, inventory: &Value) -> Result<Value, String> {
+            assert_eq!(id, "a");
+            assert_eq!(inventory, "0042");
+            let mut data = self.0.data.lock().unwrap();
+            data.events.push("prize".to_owned());
+            data.prize_detail.take().unwrap()
         }
     }
 
@@ -2135,13 +2290,15 @@ mod tests {
     async fn automatically_imports_legacy_logs_only_when_trend_history_is_empty() {
         let root = tempfile::tempdir().unwrap();
         let storage = Storage::new(root.path().to_owned()).unwrap();
-        storage
-            .log(&json!({
-                "time":1_767_000_000_000_i64,
-                "message":"开始加速 测试游戏"
-            }))
+        let mock = Mock::new(1, 0);
+        std::fs::write(root.path().join("events.jsonl"), b"{\"message\":\"\xe4").unwrap();
+        Engine::new(Box::new(MockService(mock.clone())), storage.clone(), 0)
             .await
             .unwrap();
+        assert_eq!(
+            storage.read("run.json", Value::Null).await.unwrap()["rewardHistoryReconciled"],
+            true
+        );
         storage
             .write(
                 "run.json",
@@ -2152,7 +2309,6 @@ mod tests {
             )
             .await
             .unwrap();
-        let mock = Mock::new(1, 0);
         let engine = Engine::new(Box::new(MockService(mock.clone())), storage.clone(), 0)
             .await
             .unwrap();
@@ -2204,7 +2360,7 @@ mod tests {
                 {"taskCode":"anniversaryPay","name":"购买商品","contributionDays":5,"status":"TODO"}
             ],
             "rounds":[],"shareCount":3,"pendingCount":0,"poolValue":10,"championGames":[],
-            "winterGame":{"gameId":42,"gameName":"限免测试游戏"},
+            "winterGame":{"gameId":42,"gameName":"限免测试游戏","seconds":1,"expiresAt":now_ms()+60_000},
             "winter":{"lotteryTicket":1,"status":1,"startTime":1,"endTime":now_ms()+60_000,
                 "tasks":[{"taskId":"007","type":14,"status":1,"title":"每日加速","subTitle":""}]}
         })
@@ -2234,6 +2390,11 @@ mod tests {
         let settings = Arc::get_mut(&mut engine).unwrap();
         settings.buffer = 0.0;
         settings.tick = Duration::from_millis(50);
+        settings
+            .app_settings
+            .get_mut()
+            .unwrap()
+            .shutdown_after_completion = true;
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         settings
             .port
@@ -2244,6 +2405,7 @@ mod tests {
                 .await
                 .unwrap();
             engine.worker.lock().await.take().unwrap().await.unwrap();
+            assert!(engine.shutdown_commands.lock().unwrap().is_empty());
             let run = &engine.snapshot().await["run"];
             assert_eq!(run["status"], "completed", "{run}");
             assert!(run["pending"].is_null() && run["ownedGameId"].is_null());
@@ -2259,11 +2421,13 @@ mod tests {
         assert_eq!(
             mock.events(),
             [
+                "membership",
                 "start",
                 "stop",
                 "anniversaryV2.winterSale.task.claim",
                 "anniversaryV2.winterSale.draw",
                 "anniversaryV2.winterSale.draw",
+                "membership",
                 "membership",
                 "membership"
             ]
@@ -2360,9 +2524,9 @@ mod tests {
             assert_eq!(
                 mock.events(),
                 if failure == "timeout" {
-                    vec!["anniversaryV2.winterSale.draw"]
+                    vec!["membership", "anniversaryV2.winterSale.draw"]
                 } else {
-                    vec!["anniversaryV2.winterSale.draw", "membership"]
+                    vec!["membership", "anniversaryV2.winterSale.draw", "membership"]
                 }
             );
         }
@@ -2395,6 +2559,7 @@ mod tests {
         assert_eq!(
             mock.events(),
             [
+                "membership",
                 "anniversaryV2.winterSale.task.claim",
                 "anniversaryV2.winterSale.draw",
                 "membership"
@@ -2468,7 +2633,7 @@ mod tests {
                 .dispatch("anniversary-start", json!({"draw":false}))
                 .await
                 .is_err());
-            assert_eq!(mock.events(), ["voice.submit"]);
+            assert_eq!(mock.events(), ["membership", "voice.submit"]);
         }
     }
 
@@ -2509,6 +2674,19 @@ mod tests {
                         end: now - 1,
                     },
                 );
+                if !renewal {
+                    data.activity["tasks"].as_array_mut().unwrap().push(json!({
+                        "id":5,"type":7,"status":1,"title":"限免即将结束","supported":true,"seconds":600
+                    }));
+                    data.mappings["a:5"] = json!({"gameId":45,"gameName":"限免余量不足游戏"});
+                    data.free_access.insert(
+                        45,
+                        FreeAccess::Limited {
+                            start: now - 10_000,
+                            end: now + 180_000,
+                        },
+                    );
+                }
             }
             let mut engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
             let test_engine = Arc::get_mut(&mut engine).unwrap();
@@ -2539,7 +2717,15 @@ mod tests {
                         .contains("新的有效会员时长")));
             } else {
                 assert_eq!(started, vec![43, 42]);
-                assert!(run["message"].as_str().unwrap().contains("2 组"));
+                assert!(run["message"].as_str().unwrap().contains("3 组"));
+                assert!(run["logs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("限免剩余时间不足")));
             }
             let lottery = data
                 .events
@@ -2578,10 +2764,32 @@ mod tests {
             let test_engine = Arc::get_mut(&mut engine).unwrap();
             test_engine.tick = Duration::from_millis(50);
             test_engine.buffer = 0.0;
+            mock.hold_claim
+                .store(enabled && status == 1, Ordering::SeqCst);
+            engine
+                .app_settings
+                .lock()
+                .unwrap()
+                .shutdown_after_completion = true;
             engine
                 .dispatch("start", json!({"ids":["a"],"autoClickTasks":enabled}))
                 .await
                 .unwrap();
+            if enabled && status == 1 {
+                tokio::time::timeout(Duration::from_secs(3), mock.claim_entered.notified())
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while engine.snapshot().await["run"]["elapsed"].as_f64().unwrap() < 0.1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(engine.snapshot().await["run"]["pending"]["taskId"], "002");
+                mock.hold_claim.store(false, Ordering::SeqCst);
+                mock.claim_release.notify_one();
+            }
             let worker = engine.worker.lock().await.take().unwrap();
             tokio::time::timeout(Duration::from_secs(10), worker)
                 .await
@@ -2590,6 +2798,10 @@ mod tests {
             let run = &engine.snapshot().await["run"];
             assert_eq!(run["status"], "completed", "{run}");
             assert!(run["pending"].is_null());
+            assert_eq!(
+                engine.shutdown_commands.lock().unwrap().len(),
+                usize::from(status == 1)
+            );
             let data = mock.data.lock().unwrap();
             let events: Vec<_> = data
                 .events
@@ -2627,8 +2839,10 @@ mod tests {
         execute(&engine).await;
         let events = mock.events();
         let first = |event| events.iter().position(|item| item == event).unwrap();
-        assert!(first("draw") < first("membership"));
-        assert!(first("membership") < first("start"));
+        assert!(first("membership") < first("draw"));
+        assert!(events[first("draw") + 1..first("start")]
+            .iter()
+            .any(|e| e == "membership"));
         assert_eq!(engine.snapshot().await["run"]["status"], "completed");
     }
 
@@ -2832,7 +3046,9 @@ mod tests {
                     "seconds":2,"status":status,"manual":true});
                 let group =
                     json!({"gameId":42,"gameName":"Warframe","platformId":6,"tasks":[task]});
-                assert!(engine.prepare_group(&group).await.unwrap().is_empty());
+                let (pending, verified) = engine.prepare_group(&group).await.unwrap();
+                assert!(pending.is_empty());
+                assert!(!verified);
                 assert_eq!(
                     engine.collect(&task).await.unwrap_err(),
                     "这是手机端加速任务，PC 客户端不计入"
@@ -2879,7 +3095,6 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let original_run_bytes = std::fs::read(root.path().join("run.json")).unwrap();
             let backend = Backend::new(storage.clone(), 9222, root.path().join("unused.exe"))
                 .await
                 .unwrap();
@@ -2909,10 +3124,10 @@ mod tests {
                 .unwrap_err()
                 .contains("待核对"));
             assert_eq!(engine.snapshot().await["run"]["pending"], pending);
-            assert_eq!(
-                std::fs::read(root.path().join("run.json")).unwrap(),
-                original_run_bytes
-            );
+            let persisted = storage.read("run.json", Value::Null).await.unwrap();
+            assert_eq!(persisted["status"], "interrupted");
+            assert_eq!(persisted["pending"], pending);
+            assert_eq!(persisted["rewardHistoryReconciled"], true);
         }
     }
 
@@ -3049,6 +3264,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let old_port = if port == 9222 { 9223 } else { 9222 };
+        storage
+            .write(
+                "run.json",
+                &json!({"ownedGameId":42.0,"cleanupError":"旧端口失效","pending":{"kind":"claim"}}),
+            )
+            .await
+            .unwrap();
         let backend = Backend::new(storage.clone(), old_port, exe.clone())
             .await
             .unwrap();
@@ -3056,6 +3278,24 @@ mod tests {
             .await
             .unwrap();
         let payload = json!({"executablePath":exe,"debugPort":port});
+        for input in [json!({"gameId":42}), json!({"gameId":43,"confirmed":true})] {
+            assert!(engine.dispatch("release-owned", input).await.is_err());
+        }
+        engine
+            .dispatch("release-owned", json!({"gameId":42,"confirmed":true}))
+            .await
+            .unwrap();
+        let saved = storage.read("run.json", Value::Null).await.unwrap();
+        assert!(saved["ownedGameId"].is_null() && saved["cleanupError"].is_null());
+        assert_eq!(saved["pending"]["kind"], "claim");
+        assert!(engine
+            .dispatch("client-settings", payload.clone())
+            .await
+            .is_err());
+        engine
+            .dispatch("reconcile", json!({"confirmed":true}))
+            .await
+            .unwrap();
         engine
             .dispatch("client-settings", payload.clone())
             .await
@@ -3130,6 +3370,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_prize_detail_preserves_the_draw_on_success_and_failure() {
+        for success in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = Storage::new(root.path().to_owned()).unwrap();
+            let mock = Mock::new(3, 1);
+            {
+                let mut data = mock.data.lock().unwrap();
+                data.membership = json!({"expiresAt":now_ms() - 600_000});
+                data.renew_on_draw = Some(now_ms() + 3_600_000);
+                data.prize_detail = Some(if success {
+                    Ok(json!({"awardName":"会员1小时", "grantStatus":1}))
+                } else {
+                    Err("详情暂不可用".to_owned())
+                });
+            }
+            let engine = fixture(&mock, storage.clone()).await;
+            engine
+                .change(|run| run["startedAt"] = json!(now_ms() - 300_000))
+                .await
+                .unwrap();
+            let start = Instant::now();
+            assert!(execute(&engine).await);
+            assert!(start.elapsed() >= Duration::from_millis(1200));
+            let saved = storage.read("run.json", Value::Null).await.unwrap();
+            assert_eq!(
+                saved["durationHistory"][0]["membershipSeconds"],
+                if success { 3600 } else { 0 }
+            );
+            assert!(saved["pending"].is_null());
+            assert_eq!(saved["results"].as_array().unwrap().len(), 1);
+            let record = &saved["results"][0];
+            assert_eq!(record["inventoryDetailId"], "0042");
+            assert_eq!(
+                record["prizeName"],
+                if success {
+                    "会员1小时"
+                } else {
+                    "测试奖品"
+                }
+            );
+            assert_eq!(record["detail"]["grantStatus"] == 1, success);
+            assert_eq!(mock.events().iter().filter(|e| *e == "prize").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_before_send_removes_only_the_unsent_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        let mock = Mock::new(2, 0);
+        let engine = fixture(&mock, storage.clone()).await;
+        engine.busy.store(true, Ordering::SeqCst);
+        let client = engine.service.lock().await;
+        let claim = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                engine
+                    .mutation(Mutation::Claim, json!({"activityId":"a","taskId":1}))
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while engine.run.lock().await["pending"].is_null() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        engine.dispatch("stop", json!({})).await.unwrap();
+        drop(client);
+        assert_eq!(claim.await.unwrap().unwrap_err(), STOPPED);
+        assert!(mock.events().is_empty());
+        assert!(engine.run.lock().await["pending"].is_null());
+        assert!(storage.read("run.json", Value::Null).await.unwrap()["pending"].is_null());
+    }
+
+    #[tokio::test]
     async fn queue_claims_ready_task_draws_and_publishes_connection() {
         let root = tempfile::tempdir().unwrap();
         let mock = Mock::new(2, 0);
@@ -3146,7 +3463,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claim_timeout_preserves_pending_on_disk_and_restart() {
+    async fn claim_pending_requires_a_saved_request_and_survives_timeout_and_restart() {
         let root = tempfile::tempdir().unwrap();
         let storage = Storage::new(root.path().to_owned()).unwrap();
         let mock = Mock::new(2, 0);
@@ -3155,6 +3472,20 @@ mod tests {
             definitive: false,
         });
         let engine = fixture(&mock, storage.clone()).await;
+        let path = root.path().join("run.json");
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert!(engine
+            .mutation(Mutation::Claim, json!({"activityId":"a","taskId":1}))
+            .await
+            .is_err());
+        assert!(engine.log("写入失败", "error").await.is_err());
+        assert!(mock.events().is_empty());
+        assert_eq!(
+            engine.snapshot().await["run"],
+            serde_json::from_slice::<Value>(&saved).unwrap()
+        );
+        std::fs::write(path, saved).unwrap();
         assert!(!execute(&engine).await);
         assert_eq!(engine.snapshot().await["run"]["pending"]["kind"], "claim");
         assert_eq!(
@@ -3206,6 +3537,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_acceleration_finishes_the_claim_before_cleanup() {
+        for user_stop in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mock = Mock::new(1, 0);
+            mock.hold_claim.store(true, Ordering::SeqCst);
+            let mut engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+            let test_engine = Arc::get_mut(&mut engine).unwrap();
+            test_engine.tick = Duration::from_millis(25);
+            test_engine.buffer = 0.0;
+            engine.busy.store(true, Ordering::SeqCst);
+            let worker = tokio::spawn({
+                let engine = engine.clone();
+                async move { execute(&engine).await }
+            });
+            tokio::time::timeout(Duration::from_secs(3), mock.claim_entered.notified())
+                .await
+                .unwrap();
+            if user_stop {
+                engine.stop().await.unwrap();
+            } else {
+                mock.data.lock().unwrap().acceleration["gameId"] = json!(43);
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !engine.cancelled.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert!(!worker.is_finished());
+            mock.claim_release.notify_one();
+            assert!(!worker.await.unwrap());
+            let run = &engine.snapshot().await["run"];
+            assert_eq!(run["status"], if user_stop { "stopped" } else { "error" });
+            assert!(run["pending"].is_null() && run["ownedGameId"].is_null());
+            assert!(!mock.events().iter().any(|e| e == "draw"));
+        }
+    }
+
+    #[tokio::test]
+    async fn acceleration_time_keeps_accumulating_during_a_slow_claim() {
+        let root = tempfile::tempdir().unwrap();
+        let mock = Mock::new(1, 0);
+        mock.hold_claim.store(true, Ordering::SeqCst);
+        let mut engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+        let test_engine = Arc::get_mut(&mut engine).unwrap();
+        test_engine.tick = Duration::from_secs(1);
+        test_engine.buffer = 0.0;
+        let worker = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(35),
+                    engine.run_worker(Queue::Activities(vec!["a".to_owned()])),
+                )
+                .await
+                .unwrap()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), mock.claim_entered.notified())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15_100)).await;
+        mock.claim_release.notify_one();
+        assert!(worker.await.unwrap());
+        assert!(engine.snapshot().await["run"]["acceleratedSecondsTotal"]
+            .as_f64()
+            .unwrap()
+            > 15.0);
+    }
+
+    #[tokio::test]
     async fn stopping_waits_for_claim_but_never_starts_a_draw() {
         let root = tempfile::tempdir().unwrap();
         let mock = Mock::new(2, 0);
@@ -3237,13 +3640,14 @@ mod tests {
     async fn stopped_run_saves_verified_time_and_counts_its_membership_only_once() {
         let root = tempfile::tempdir().unwrap();
         let mock = Mock::new(1, 1);
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        let mut engine = fixture(&mock, storage.clone()).await;
         {
             let mut data = mock.data.lock().unwrap();
+            data.membership["expiresAt"] = json!(now_ms() + 2 * 86_400_000);
             data.renew_on_draw =
                 Some(data.membership["expiresAt"].as_i64().unwrap() + 3 * 3_600_000);
         }
-        let storage = Storage::new(root.path().to_owned()).unwrap();
-        let mut engine = fixture(&mock, storage.clone()).await;
         Arc::get_mut(&mut engine).unwrap().tick = Duration::from_millis(20);
         engine.busy.store(true, Ordering::SeqCst);
         let worker = tokio::spawn({
@@ -3293,6 +3697,7 @@ mod tests {
             .await
             .unwrap();
         let start = engine.begin_run(Value::Null, "正在执行").await.unwrap();
+        mock.data.lock().unwrap().membership = json!({"expiresAt":now_ms() + 86_400_000});
         engine.change(|run| {
             run["pending"] = json!({"kind":"draw-reconcile"});
             run["acceleratedSecondsTotal"] = json!(101.25);
@@ -3313,7 +3718,98 @@ mod tests {
             run["durationHistory"],
             json!([{"time":yesterday,"membershipSeconds":10800,"accelerationSeconds":101.25}])
         );
-        assert_eq!(mock.events(), ["membership"]);
+        assert_eq!(mock.events(), ["membership", "membership"]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_only_follows_a_successful_queue_and_cancel_runs_once() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for successful in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mock = Mock::new(2, 0);
+            mock.data.lock().unwrap().refresh_after_claim_fails = !successful;
+            let engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+            engine
+                .port
+                .store(port.local_addr().unwrap().port(), Ordering::SeqCst);
+            engine
+                .dispatch(
+                    "app-settings",
+                    json!({"shutdownAfterCompletion":true,"closeBehavior":"background"}),
+                )
+                .await
+                .unwrap();
+            engine
+                .dispatch("start", json!({"ids":["a"]}))
+                .await
+                .unwrap();
+            engine.worker.lock().await.take().unwrap().await.unwrap();
+            if !successful {
+                assert!(engine.pending_shutdown().is_none());
+                assert!(engine.shutdown_commands.lock().unwrap().is_empty());
+                continue;
+            }
+            assert!(engine.pending_shutdown().unwrap() > now_ms());
+            for action in ["start", "anniversary-start"] {
+                assert_eq!(
+                    engine
+                        .dispatch(action, json!({"ids":["a"]}))
+                        .await
+                        .unwrap_err(),
+                    "请先取消自动关机，再启动任务"
+                );
+            }
+            engine.dispatch("cancel-shutdown", json!({})).await.unwrap();
+            engine.dispatch("cancel-shutdown", json!({})).await.unwrap();
+            assert!(engine.pending_shutdown().is_none());
+            assert_eq!(
+                *engine.shutdown_commands.lock().unwrap(),
+                [&["/s", "/t", "30"][..], &["/a"][..]]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_shutdown_clears_on_poll_and_cancellation_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = fixture(
+            &Mock::new(3, 0),
+            Storage::new(root.path().to_owned()).unwrap(),
+        )
+        .await;
+        let deadline = now_ms() + 30_000;
+        *engine.shutdown_at.lock().unwrap() = Some(deadline);
+        assert_eq!(engine.snapshot().await["shutdownAt"], deadline);
+        *engine.shutdown_at.lock().unwrap() = Some(now_ms() - 1);
+        assert!(engine.snapshot().await["shutdownAt"].is_null());
+        assert!(engine.shutdown_at.lock().unwrap().is_none());
+        engine.dispatch("cancel-shutdown", json!({})).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_panic_releases_busy_and_preserves_unconfirmed_claim() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        let mock = Mock::new(2, 0);
+        mock.panic_on_claim.store(true, Ordering::SeqCst);
+        let engine = fixture(&mock, storage.clone()).await;
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        engine
+            .port
+            .store(port.local_addr().unwrap().port(), Ordering::SeqCst);
+        let payload = json!({"ids":["a"]});
+        engine.dispatch("start", payload.clone()).await.unwrap();
+        engine.worker.lock().await.take().unwrap().await.unwrap();
+        assert!(!engine.busy.load(Ordering::SeqCst));
+        let saved = storage.read("run.json", Value::Null).await.unwrap();
+        assert_eq!(saved["status"], "error");
+        assert!(saved["message"].as_str().unwrap().contains("异常中断"));
+        assert_eq!(saved["pending"]["kind"], "claim");
+        assert!(engine
+            .dispatch("start", payload)
+            .await
+            .unwrap_err()
+            .contains("待核对"));
     }
 
     #[tokio::test]

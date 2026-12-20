@@ -73,7 +73,7 @@ npm run test:desktop
 node scripts\smoke-desktop.js C:\path\to\AutoBiubiu.exe
 ```
 
-[桌面冒烟测试](../scripts/smoke-desktop.js)使用显式 `--smoke-test` 隔离目录，检查真实 IPC、导航、主题、搜索、勾选、布局、设置保存、托盘、单实例和退出保存，同时验证关机横幅倒计时、跨页及刷新保留、取消失败提示与取消成功。关机状态与取消结果均为隔离夹具，不调用 `shutdown.exe`；不连接 biubiu，也不执行加速、领取或抽奖。报告与截图写入新建的 `data\tauri-smoke-*\`，不会提交到仓库。
+[桌面冒烟测试](../scripts/smoke-desktop.js)使用显式 `--smoke-test` 隔离目录，检查真实 IPC、导航、主题、搜索、勾选、布局、托盘、单实例和退出保存。设置页会验证遗留加速确认与解锁、草稿跨轮询保留、路径无效时的错误提示、保存失败回滚、关闭方式提示、手动更新检查和后台操作中文提示。关机横幅会验证倒计时、跨页及刷新保留、取消失败提示与取消成功。倒计时内检查任务启动按钮，取消后核对按钮恢复。设置 `AUTOBIUBIU_SMOKE_MEMBERSHIP=1` 可用模拟会员数据验证周年庆确认框。测试使用模拟活动、版本和关机状态，关机操作仅更新隔离数据。报告与截图写入新建的 `data\tauri-smoke-*\`。
 
 ### 辅助脚本测试
 
@@ -106,7 +106,7 @@ npm run test:release
 需要定位连接过程时，可使用可选的诊断脚本：
 
 ```powershell
-powershell.exe -NoProfile -File scripts\diagnose-client-start.ps1 -Executable src-tauri\target\debug\autobiubiu.exe -Port 9222
+powershell.exe -NoProfile -File scripts\diagnose-client-start.ps1 -Executable src-tauri\target\debug\AutoBiubiu.exe -Port 9222
 ```
 
 该脚本启动指定 EXE、点击一次连接并检查页面状态；不会代为确认 UAC 或客户端重启，也不执行活动任务，结束后保留窗口。

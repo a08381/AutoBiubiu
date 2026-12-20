@@ -62,6 +62,9 @@ try {
   assert.equal(report.passed, true, JSON.stringify(report));
   assert.equal(report.shutdown, true);
   assert.equal(report.checks.singleInstance, true);
+  const run = JSON.parse(await readFile(path.join(outputDir, 'profile/data/run.json'), 'utf8'));
+  assert.equal(run.ownedGameId, null, '退出后仍有遗留加速记录');
+  assert.equal(run.status, 'stopped');
   if (report.checks.clientSettings) {
     const settings = JSON.parse(await readFile(path.join(outputDir, 'profile/data/settings.json'), 'utf8'));
     assert.equal(path.resolve(settings.executablePath), path.join(outputDir, 'client-fixture/biubiu.exe'));

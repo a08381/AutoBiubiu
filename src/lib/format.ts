@@ -1,7 +1,6 @@
 import { PC_PLATFORM_ID, type ActivityTask, type GameMapping, type PlatformId, type TaskId, type Timestamp } from './types';
 
 const platformLabels: Record<PlatformId, string> = { 6: 'PC', 7: 'Switch', 8: 'PlayStation', 9: 'Xbox', 10: 'Steam Deck' };
-const legacyConsoleHint = /主机|游戏机|\b(?:ps[45]?|playstation[45]?|xbox(?:one|series[xs]?|360)?|switch|steam[\s-]*deck)\b/i;
 export const TASK_PLATFORM_REFRESH = '任务平台待确认，请更新公开内容或刷新活动与进度。';
 export const MAPPING_PLATFORM_REFRESH = '旧映射需重新匹配，请刷新活动后重新设置游戏。';
 
@@ -46,8 +45,7 @@ export function taskKey(activityId: string, taskId: TaskId): string {
 }
 
 export function canConfigure(task: ActivityTask): boolean {
-  return task.type === 7 && task.reason !== '这是手机端加速任务，PC 客户端不计入'
-    && !/手机端|移动端|安卓|iOS|手游/i.test(`${task.title} ${task.description ?? ''}`);
+  return task.canConfigure === true;
 }
 
 function isPlatformId(value: number): value is PlatformId {
@@ -59,10 +57,7 @@ export function platformLabel(platformId?: number | null): string {
 }
 
 export function taskPlatformId(task: ActivityTask): PlatformId | undefined {
-  if (task.platformId != null) return isPlatformId(task.platformId) ? task.platformId : undefined;
-  const text = `${task.title} ${task.description ?? ''}`.normalize('NFKC');
-  // Only the backend assigns console IDs; an old console snapshot must be refreshed, not searched as PC.
-  return legacyConsoleHint.test(text) ? undefined : PC_PLATFORM_ID;
+  return task.platformId != null && isPlatformId(task.platformId) ? task.platformId : undefined;
 }
 
 export function matchesPlatform(candidate: number | null | undefined, required: PlatformId | undefined): boolean {

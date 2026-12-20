@@ -2,9 +2,9 @@
   import { buildDurationTrend, formatTrendDuration, type TrendRange } from './durationTrend';
   import type { DurationHistoryRecord } from './types';
 
-  let { history = [] }: { history?: DurationHistoryRecord[] } = $props();
+  let { history = [], now }: { history?: DurationHistoryRecord[]; now: number } = $props();
   let range = $state<TrendRange>('day');
-  const buckets = $derived(buildDurationTrend(history, range));
+  const buckets = $derived(buildDurationTrend(history, range, now));
   const membershipTotal = $derived(buckets.reduce((total, bucket) => total + bucket.membershipSeconds, 0));
   const accelerationTotal = $derived(buckets.reduce((total, bucket) => total + bucket.accelerationSeconds, 0));
   const accelerationComplete = $derived(buckets.every((bucket) => bucket.accelerationComplete));

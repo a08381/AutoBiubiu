@@ -5,7 +5,9 @@
   "description": "基于 Tauri、Rust 和 Svelte 的 Windows 本地 biubiu 活动助手",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.12.0" },
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "version:sync": "node scripts/sync-version.mjs",
     "prestart": "npm run version:sync",
@@ -21,7 +23,7 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "build": "npm run check && vite build",
     "test": "npm run test:frontend && npm run test:rust && npm run test:packaging && npm run test:release",
-    "test:frontend": "vitest run test/frontend.test.ts",
+    "test:frontend": "vitest run test/frontend.test.ts && vitest run --config vitest.interaction.config.ts test/frontend-interaction.test.ts",
     "test:rust": "node scripts/cargo.mjs test --manifest-path src-tauri/Cargo.toml",
     "test:desktop": "node scripts/smoke-desktop.js",
     "test:packaging": "node --test test/portable.test.mjs",
@@ -39,6 +41,7 @@
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@tauri-apps/cli": "^2.0.0",
     "@types/node": "^22.0.0",
+    "jsdom": "^26.1.0",
     "svelte": "^5.0.0",
     "svelte-check": "^4.0.0",
     "typescript": "^5.0.0",

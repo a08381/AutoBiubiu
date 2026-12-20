@@ -24,7 +24,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $fixtureRoot 'src-tauri\target\debug') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\launch.ps1') -Destination (Join-Path $fixtureRoot 'scripts\launch.ps1')
     $releaseFile = Join-Path $fixtureRoot 'src-tauri\target\release\AutoBiubiu.exe'
-    $debugFile = Join-Path $fixtureRoot 'src-tauri\target\debug\autobiubiu.exe'
+    $debugFile = Join-Path $fixtureRoot 'src-tauri\target\debug\AutoBiubiu.exe'
     [IO.File]::WriteAllText($releaseFile, 'fixture - never executed')
     [IO.File]::WriteAllText($debugFile, 'fixture - never executed')
     $older = [datetime]'2020-01-01T00:00:00Z'

@@ -2,7 +2,7 @@
   const report = { rendered: false, ipc: false, importValidation: false, operationsBlocked: false,
     navigation: false, anniversary: false, themeSwitch: false, activityFilter: false, activitySelection: false,
     activityDetails: false, windowControls: false, desktopLayout: false, membershipDisplay: false, clientSettings: false,
-    updateBanner: false, shutdownBanner: false };
+    appSettings: false, operationLabel: false, manualUpdate: false, updateBanner: false, shutdownBanner: false };
   const internals = window.__TAURI_INTERNALS__;
   const send = (extra = {}) => internals?.invoke('smoke_report', { report: { ...report, ...extra } }).catch((error) => console.error('smoke_report failed', error));
   const waitFor = async (check, timeout = 10000) => {
@@ -30,7 +30,7 @@
     let state;
     try {
       state = await internals?.invoke('get_state');
-      report.ipc = !!state && state.run?.status === 'idle';
+      report.ipc = !!state && !!state.run;
     } catch (error) {
       return send({ error: `读取状态失败：${error?.message || error}` });
     }
@@ -39,6 +39,22 @@
     const shutdownControls = !!shutdownBanner && [...shutdownBanner.querySelectorAll('button')]
       .some((button) => button.textContent === '取消关机');
     const previousShutdownAt = sessionStorage.getItem('smoke-shutdown-at');
+    if (previousShutdownAt === null) {
+      click('.nav-rail button[title="设置"]');
+      const confirm = await waitFor(() => document.querySelector('.settings-page .confirmation input'));
+      const form = confirm.closest('form');
+      const locked = document.querySelector('#client-port').disabled && confirm.validity.valueMissing
+        && form.textContent.includes(String(state.run.ownedGameId));
+      confirm.click();
+      form.querySelector('button[type="submit"]').click();
+      const unlocked = await waitFor(() => !form.isConnected && !document.querySelector('#client-port').disabled);
+      const released = await internals.invoke('get_state');
+      report.releaseOwned = state.run.status === 'interrupted' && !!locked && !!unlocked
+        && released.run.ownedGameId === null && released.run.status === 'stopped';
+      click('.nav-rail button[title="活动"]');
+    } else {
+      report.releaseOwned = state.run.ownedGameId === null && state.run.status === 'stopped';
+    }
     const shutdownPreserved = previousShutdownAt === null || Number(previousShutdownAt) === state.shutdownAt;
     sessionStorage.setItem('smoke-shutdown-at', String(state.shutdownAt));
     const initialSeconds = Number(/将在 (\d+) 秒后关机/.exec(shutdownBanner?.textContent)?.[1]);
@@ -46,8 +62,8 @@
       const seconds = Number(/将在 (\d+) 秒后关机/.exec(shutdownBanner.textContent)?.[1]);
       return seconds > 0 && seconds < initialSeconds;
     }, 3000));
-    const banner = await waitFor(() => document.querySelector('[aria-label="应用更新提示"]'));
-    const release = await internals.invoke('check_update');
+    let banner = await waitFor(() => document.querySelector('[aria-label="应用更新提示"]'));
+    const release = await internals.invoke('check_update', { manual: false });
     const bannerControls = !!banner && banner.textContent.includes(`v${release.latestVersion}`)
       && banner.textContent.includes(`v${release.currentVersion}`)
       && [...banner.querySelectorAll('button')].some((button) => button.textContent.includes('查看更新'));
@@ -120,13 +136,11 @@
       await new Promise((resolve) => setTimeout(resolve, 2200));
       const start = anniversary.querySelector('.anniversary-actions .primary');
       const bounds = start.getBoundingClientRect();
-      click('.anniversary-actions .primary');
-      const dialog = await waitFor(() => document.querySelector('dialog[aria-labelledby="anniversary-confirm-title"][open]'));
-      report.anniversary = !!dialog && dialog.textContent.includes('周年庆测试草稿') && dialog.textContent.includes('测试游戏')
+      report.anniversary = start.disabled && voice.value === '周年庆测试草稿'
+        && anniversary.querySelector('#champion-game').value === '42'
         && !anniversary.querySelector('.click-tasks input').disabled && anniversary.querySelector('.click-tasks input').checked
         && bounds.bottom <= innerHeight
         && anniversary.querySelector('.records-content').scrollWidth <= anniversary.clientWidth + 1;
-      dialog?.close();
     } else {
       report.anniversary = !!anniversary?.querySelector('button:disabled') && !anniversary.querySelector('.anniversary-task');
     }
@@ -158,6 +172,14 @@
     inputValue(pathInput, 'D:\\草稿目录\\biubiu.exe');
     await new Promise((resolve) => setTimeout(resolve, 2300));
     const draftPreserved = portInput.value === String(newPort) && pathInput.value === 'D:\\草稿目录\\biubiu.exe';
+    inputValue(pathInput, 'invalid.exe');
+    click('.client-settings-panel button[type="submit"]');
+    const rejected = await waitFor(() => document.querySelector('.notifications [role="alert"]')?.textContent.includes('请选择实际存在的')
+      && settingsForm.querySelector('[role="alert"]') && !pathInput.disabled);
+    const unchanged = await internals.invoke('get_state');
+    report.settingsFailure = !!rejected && pathInput.value === 'invalid.exe' && portInput.value === String(newPort)
+      && unchanged.clientSettings.debugPort === state.clientSettings.debugPort
+      && unchanged.clientSettings.executablePath === state.clientSettings.executablePath;
     inputValue(pathInput, fixturePath);
     await new Promise((resolve) => setTimeout(resolve, 0));
     click('.client-settings-panel button[type="submit"]');
@@ -168,6 +190,26 @@
     report.clientSettings = !!initialSettings && !!detected && !!invalidPort && draftPreserved && !!saved && persisted
       && settingsBounds.right <= innerWidth + 1 && settingsForm.scrollWidth <= settingsForm.clientWidth + 1;
     document.querySelector('[aria-label="收起提示"]')?.click();
+    click('[aria-label="暂时关闭更新提示"]');
+    await waitFor(() => !banner.isConnected);
+    [...document.querySelectorAll('.setting-row button')].find((button) => button.textContent === '检查更新').click();
+    banner = await waitFor(() => document.querySelector('[aria-label="应用更新提示"]'));
+    report.manualUpdate = !!banner && banner.textContent.includes('v9999.0.1');
+
+    const shutdownSwitch = document.querySelector('.switch-control input');
+    click('.switch-control input');
+    const rolledBack = await waitFor(() => document.querySelector('.notifications')?.textContent.includes('模拟保存设置失败')
+      && !shutdownSwitch.disabled && !shutdownSwitch.checked);
+    const afterFailure = await internals.invoke('get_state');
+    click('[aria-label="收起提示"]');
+    click('.close-options button:last-child');
+    const exitLabel = await waitFor(() => document.querySelector('.window-close[aria-label="退出应用"]'));
+    const scanning = () => document.querySelector('.statusbar-message')?.textContent.includes('正在刷新活动…');
+    const translated = await waitFor(scanning);
+    click('.close-options button:first-child');
+    const trayLabel = await waitFor(() => document.querySelector('.window-close[aria-label="关闭到托盘"]'));
+    report.operationLabel = !!translated && !!(await waitFor(() => !scanning()));
+    report.appSettings = !!rolledBack && !afterFailure.appSettings.shutdownAfterCompletion && !!exitLabel && !!trayLabel;
     const savedTheme = localStorage.getItem('autobiubiu-theme');
     try {
       click('.theme-options button:nth-child(2)');
@@ -194,7 +236,7 @@
       && ['.activity-browser', '.execution-pane', '.statusbar', '.account-area', '.membership-info'].every((selector) => {
         const bounds = document.querySelector(selector)?.getBoundingClientRect();
         return bounds && bounds.width > 0 && bounds.height > 0 && bounds.right <= innerWidth + 1 && bounds.bottom <= innerHeight + 1;
-      }) && document.querySelector('.start-button')?.disabled === !state.connection.connected;
+      }) && document.querySelector('.start-button')?.disabled === true;
     // 双横幅占用高度时，最小窗口通过运行面板内滚动访问停止按钮。
     document.querySelector('.stop-button').scrollIntoView({ block: 'nearest' });
     const bannerBounds = banner?.getBoundingClientRect();
@@ -232,7 +274,19 @@
       const cancelledState = await internals.invoke('get_state');
       report.shutdownCancellation = !!cancelFailed && failedState.shutdownAt === state.shutdownAt && !!cancelled
         && cancelledState.shutdownAt === null
+        && document.querySelector('.start-button')?.disabled === !cancelledState.connection.connected
         && cancelledState.appSettings.shutdownAfterCompletion === state.appSettings.shutdownAfterCompletion;
+      if (state.anniversary) {
+        click('.nav-rail button[title="周年庆"]');
+        const voice = await waitFor(() => document.querySelector('#anniversary-voice:not(:disabled)'));
+        inputValue(voice, '周年庆测试草稿');
+        inputValue(document.querySelector('#champion-game'), '42');
+        await waitFor(() => document.querySelector('.anniversary-actions .primary:not(:disabled)'));
+        click('.anniversary-actions .primary');
+        const dialog = await waitFor(() => document.querySelector('dialog[aria-labelledby="anniversary-confirm-title"][open]'));
+        report.anniversary &&= !!dialog && dialog.textContent.includes('周年庆测试草稿') && dialog.textContent.includes('测试游戏');
+        dialog?.close();
+      }
     }
     const failed = Object.entries(report).filter(([, passed]) => !passed).map(([key]) => key);
     if (failed.length) return send({ error: `界面检查未通过：${failed.join('、')}` });

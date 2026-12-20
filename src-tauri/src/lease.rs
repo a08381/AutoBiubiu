@@ -19,11 +19,13 @@ impl Lease {
             std::env::temp_dir()
                 .join("autobiubiu")
                 .join(format!("automation-{port}.lock")),
+            confirm_recovery,
         )
     }
 
-    fn at(path: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(path.parent().ok_or("运行锁路径无效")?).map_err(|e| e.to_string())?;
+    fn at(path: PathBuf, confirm: impl Fn(&str) -> bool) -> Result<Self, String> {
+        let dir = path.parent().ok_or("运行锁路径无效")?;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let guard = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -35,44 +37,81 @@ impl Lease {
             .try_lock_exclusive()
             .map_err(|_| "另一份 AutoBiubiu 正在执行任务".to_owned())?;
         let token = format!("{}-{}", std::process::id(), crate::domain::now_ms());
+        // 旧版只识别 JSON 锁，完整写入后再发布，且不能覆盖旧版刚创建的锁。
+        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        temp.write_all(
+            json!({"pid":std::process::id(),"token":token})
+                .to_string()
+                .as_bytes(),
+        )
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
         for _ in 0..2 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let written = file
-                        .write_all(
-                            json!({"pid":std::process::id(),"token":token})
-                                .to_string()
-                                .as_bytes(),
-                        )
-                        .and_then(|_| file.sync_all());
-                    if let Err(error) = written {
-                        let _ = fs::remove_file(&path);
-                        return Err(error.to_string());
-                    }
+            match temp.persist_noclobber(&path) {
+                Ok(_) => {
                     return Ok(Self {
                         path,
                         token,
                         _guard: guard,
                     });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let owner: Value =
-                        serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
-                            .map_err(|_| "旧版运行锁异常，请检查此前任务是否已结束".to_owned())?;
-                    let pid = owner["pid"]
-                        .as_u64()
-                        .filter(|p| *p > 0 && *p <= u32::MAX as u64)
-                        .ok_or("旧版运行锁的进程编号无效")? as u32;
-                    if process_alive(pid) {
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    temp = e.file;
+                    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+                    let pid = owner_pid(&bytes);
+                    if pid.is_some_and(process_alive) {
                         return Err("另一份 AutoBiubiu 正在执行任务，请先退出旧版".to_owned());
                     }
-                    fs::remove_file(&path).map_err(|e| e.to_string())?;
+                    if pid.is_some() {
+                        fs::remove_file(&path).map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                    let message = format!("运行锁损坏，请确认旧版任务已结束。\n{}", path.display());
+                    if !confirm(&message) {
+                        return Err(message);
+                    }
+                    if fs::read(&path).map_err(|e| e.to_string())? != bytes {
+                        return Err("运行锁已变化，请重新检查任务状态".into());
+                    }
+                    fs::rename(&path, path.with_extension(format!("lock.{token}.bak")))
+                        .map_err(|e| format!("备份运行锁失败：{e}"))?;
                 }
                 Err(error) => return Err(error.to_string()),
             }
         }
         Err("获取运行锁失败".to_owned())
     }
+}
+
+pub(crate) fn owner_pid(bytes: &[u8]) -> Option<u32> {
+    let owner = serde_json::from_slice::<Value>(bytes).ok()?;
+    u32::try_from(owner["pid"].as_u64()?)
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
+#[cfg(windows)]
+fn confirm_recovery(message: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+    };
+    let prompt: Vec<u16> = format!("{message}\n\n是否备份损坏的锁并继续？")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            prompt.as_ptr(),
+            windows_sys::w!("AutoBiubiu · 恢复运行锁"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) == IDYES
+    }
+}
+
+#[cfg(not(windows))]
+fn confirm_recovery(_: &str) -> bool {
+    false
 }
 
 impl Drop for Lease {
@@ -130,19 +169,31 @@ mod tests {
     fn exclusive_and_released_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run.lock");
-        let first = Lease::at(path.clone()).unwrap();
-        assert!(Lease::at(path.clone()).is_err());
+        let first = Lease::at(path.clone(), |_| false).unwrap();
+        assert!(Lease::at(path.clone(), |_| true).is_err());
         drop(first);
         assert!(!path.exists());
-        assert!(Lease::at(path).is_ok());
+        assert!(Lease::at(path, |_| false).is_ok());
     }
     #[test]
     fn respects_legacy_live_owner_and_corrupt_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run.lock");
         fs::write(&path, json!({"pid":std::process::id()}).to_string()).unwrap();
-        assert!(Lease::at(path.clone()).is_err());
+        assert!(Lease::at(path.clone(), |_| panic!()).is_err());
         fs::write(&path, "{broken").unwrap();
-        assert!(Lease::at(path).is_err());
+        let error = Lease::at(path.clone(), |_| false).err().unwrap();
+        assert!(error.contains(path.to_str().unwrap()));
+        assert!(Lease::at(path.clone(), |_| {
+            fs::write(&path, json!({"pid":std::process::id()}).to_string()).unwrap();
+            true
+        })
+        .is_err());
+        fs::write(&path, "{broken").unwrap();
+        let lease = Lease::at(path.clone(), |_| true).unwrap();
+        assert_eq!(
+            fs::read_to_string(path.with_extension(format!("lock.{}.bak", lease.token))).unwrap(),
+            "{broken"
+        );
     }
 }

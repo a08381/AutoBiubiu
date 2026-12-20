@@ -21,8 +21,8 @@ export function openExternal(url: string): Promise<void> {
   return invokeDesktop<void>('open_external', { url });
 }
 
-export function checkUpdate(): Promise<ReleaseUpdate | null> {
-  return invokeDesktop<ReleaseUpdate | null>('check_update');
+export function checkUpdate(manual = false): Promise<ReleaseUpdate | null> {
+  return invokeDesktop<ReleaseUpdate | null>('check_update', { manual });
 }
 
 export function openLatestRelease(): Promise<void> {

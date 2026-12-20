@@ -18,7 +18,7 @@
 
 1. 尝试已有 CDP 页面；失败后通过临时绑定检查本机端口是否可用。端口占用或系统禁止绑定时返回具体错误，不盲目启动进程。
 2. 需要启动时使用 Windows API；release 通过内嵌 manifest 请求管理员权限，开发版按需通过 `ShellExecuteExW/runas` 启动自身辅助模式。
-3. 若需重启已有客户端，先按完整 EXE 路径确认目标，再显示默认取消的确认窗口，只处理所选安装对应的进程。
+3. 若需重启已有客户端，先按完整 EXE 路径确认目标，再显示默认取消的确认窗口，只处理所选安装对应的进程。开发版的管理员辅助进程等待确认最多 120 秒，超时即取消重启并退出。
 4. 以所选端口和回环地址启动客户端，检查早期退出并有界等待页面就绪，再建立会话。
 
 子进程环境排除 `ELECTRON_RUN_AS_NODE`、`ELECTRON_NO_ASAR`、`NODE_OPTIONS`、`NODE_PATH`，不修改系统环境。连接事件记录阶段、端口与耗时，包括 `attach`、`attach-unavailable`、`launch`、`wait-renderer`、`renderer-ready`；不记录账号令牌、Cookie 或完整用户对象。

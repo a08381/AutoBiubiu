@@ -1,7 +1,7 @@
 use fs2::FileExt;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -9,16 +9,20 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-const MIGRATION_FILES: [&str; 6] = [
+const EVENT_LOG: &str = "events.jsonl";
+const EVENT_ARCHIVE: &str = "events.1.jsonl";
+const EVENT_FILE_LIMIT: u64 = 5 * 1024 * 1024;
+const MIGRATION_FILES: [&str; 7] = [
     "activities.json",
     "mappings.json",
     "run.json",
-    "events.jsonl",
+    EVENT_ARCHIVE,
+    EVENT_LOG,
     "settings.json",
     "app-settings.json",
 ];
 
-/// Clones share the write queue. An OS file lock also serializes separate instances.
+/// 同一实例共用读写队列，跨实例由目录文件锁串行化。
 #[derive(Clone)]
 pub struct Storage {
     dir: Arc<PathBuf>,
@@ -40,13 +44,23 @@ impl Storage {
 
     pub async fn read(&self, name: &str, default: Value) -> Result<Value, String> {
         let path = self.path(name)?;
-        match tokio::fs::read(&path).await {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|e| format!("状态文件 {name} 损坏：{e}"))
+        let dir = self.dir.clone();
+        let guard = self.queue.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let bytes = {
+                let _guard = guard;
+                let _lock = directory_lock(&dir)?;
+                retry_sharing_conflict(|| fs::read(&path))
+            };
+            match bytes {
+                Ok(bytes) => serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("状态文件 {} 损坏：{e}", path.display())),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(default),
+                Err(e) => Err(format!("读取状态文件 {} 失败：{e}", path.display())),
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(default),
-            Err(e) => Err(format!("读取状态文件 {name} 失败：{e}")),
-        }
+        })
+        .await
+        .map_err(|e| format!("状态读取任务失败：{e}"))?
     }
 
     pub async fn read_events(&self) -> Result<Vec<u8>, String> {
@@ -55,11 +69,20 @@ impl Storage {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let _lock = directory_lock(&dir)?;
-            match fs::read(dir.join("events.jsonl")) {
-                Ok(contents) => Ok(contents),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-                Err(e) => Err(format!("读取事件日志失败：{e}")),
+            let mut events = Vec::new();
+            for name in [EVENT_ARCHIVE, EVENT_LOG] {
+                let mut file = match retry_sharing_conflict(|| File::open(dir.join(name))) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("打开事件日志 {name} 失败：{e}")),
+                };
+                if !events.is_empty() && !events.ends_with(b"\n") {
+                    events.push(b'\n');
+                }
+                file.read_to_end(&mut events)
+                    .map_err(|e| format!("读取事件日志 {name} 失败：{e}"))?;
             }
+            Ok(events)
         })
         .await
         .map_err(|e| format!("事件日志读取任务失败：{e}"))?
@@ -76,7 +99,7 @@ impl Storage {
             let _guard = guard;
             let _lock = directory_lock(&dir)?;
             // A damaged state is evidence, not an empty state to overwrite.
-            match fs::read(&path) {
+            match retry_sharing_conflict(|| fs::read(&path)) {
                 Ok(old) => {
                     serde_json::from_slice::<Value>(&old)
                         .map_err(|e| format!("状态文件 {} 损坏：{e}", path.display()))?;
@@ -101,12 +124,32 @@ impl Storage {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let _lock = directory_lock(&dir)?;
+            let path = dir.join(EVENT_LOG);
             let mut options = OpenOptions::new();
-            options.create(true).append(true);
+            options.create(true).read(true).append(true);
             private_mode(&mut options);
-            let mut file = options
-                .open(dir.join("events.jsonl"))
+            let mut file = retry_sharing_conflict(|| options.open(&path))
                 .map_err(|e| format!("打开日志失败：{e}"))?;
+            let size = file
+                .metadata()
+                .map_err(|e| format!("读取日志大小失败：{e}"))?
+                .len();
+            if size > 0 {
+                let mut last = [0];
+                file.seek(SeekFrom::End(-1))
+                    .and_then(|_| file.read_exact(&mut last))
+                    .map_err(|e| format!("读取日志末尾失败：{e}"))?;
+                let missing_newline = last[0] != b'\n';
+                if size + bytes.len() as u64 + u64::from(missing_newline) > EVENT_FILE_LIMIT {
+                    drop(file);
+                    retry_sharing_conflict(|| fs::rename(&path, dir.join(EVENT_ARCHIVE)))
+                        .map_err(|e| format!("归档事件日志失败：{e}"))?;
+                    return atomic_write(&path, &bytes);
+                }
+                if missing_newline {
+                    bytes.insert(0, b'\n');
+                }
+            }
             file.write_all(&bytes)
                 .and_then(|_| file.sync_data())
                 .map_err(|e| format!("写入日志失败：{e}"))
@@ -184,6 +227,25 @@ fn unique_suffix() -> String {
     )
 }
 
+fn retry_sharing_conflict<T>(operation: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(windows)]
+    for delay in [10, 25, 50, 100] {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        match operation() {
+            Err(e)
+                if matches!(
+                    e.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay))
+            }
+            result => return result,
+        }
+    }
+    operation()
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| "状态文件目录无效".to_owned())?;
     let temp = parent.join(format!(".state-{}.tmp", unique_suffix()));
@@ -199,7 +261,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("写入临时状态失败：{e}"))?;
         drop(file);
         // Rust uses replace-existing rename on Windows; never remove the old file first.
-        fs::rename(&temp, path).map_err(|e| format!("替换状态文件失败：{e}"))?;
+        retry_sharing_conflict(|| fs::rename(&temp, path))
+            .map_err(|e| format!("替换状态文件失败：{e}"))?;
         #[cfg(unix)]
         File::open(parent)
             .and_then(|dir| dir.sync_all())
@@ -325,15 +388,14 @@ fn check_legacy_lock(path: &Path) -> Result<(), String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("读取旧版运行锁失败：{e}")),
+        Err(e) => return Err(format!("读取旧版运行锁 {} 失败：{e}", path.display())),
     };
-    let owner: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "旧版运行锁异常，请先检查旧版任务是否已结束".to_owned())?;
-    let pid = owner["pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .filter(|pid| *pid > 0)
-        .ok_or_else(|| "旧版运行锁异常".to_owned())?;
+    let pid = crate::lease::owner_pid(&bytes).ok_or_else(|| {
+        format!(
+            "旧版运行锁损坏。请确认旧版任务已结束，将以下文件改名备份后重新启动桌面版。\n{}",
+            path.display()
+        )
+    })?;
     if crate::lease::process_alive(pid) {
         return Err("旧版仍在执行任务，请先停止旧版任务，再打开桌面版".to_owned());
     }
@@ -367,6 +429,15 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let storage = Storage::new(root.path().to_owned()).unwrap();
         let other = Storage::new(root.path().to_owned()).unwrap();
+        let held = directory_lock(root.path()).unwrap();
+        let read = other.read("run.json", Value::Null);
+        tokio::pin!(read);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut read)
+            .await
+            .is_err());
+        atomic_write(&root.path().join("run.json"), b"42").unwrap();
+        drop(held);
+        assert_eq!(read.await.unwrap(), 42);
         let mut writes = Vec::new();
         for n in 0..30 {
             let writer = if n % 2 == 0 {
@@ -393,6 +464,33 @@ mod tests {
             storage.read("run.json", Value::Null).await.unwrap(),
             json!({"final":true})
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_state_replacement_handles_short_and_persistent_file_locks() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        let path = root.path().join("run.json");
+        fs::write(&path, b"1").unwrap();
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let error = storage.write("run.json", &json!(2)).await.unwrap_err();
+        assert!(error.contains("替换状态文件失败"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"1");
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(reader);
+        });
+        storage.write("run.json", &json!(2)).await.unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"2");
     }
 
     #[tokio::test]
@@ -430,6 +528,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rotation_preserves_partial_lines_and_reads_one_archive_before_current() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        let current = root.path().join(EVENT_LOG);
+        let archive = root.path().join(EVENT_ARCHIVE);
+        fs::write(&current, b"{\"n\":").unwrap();
+        storage.log(&json!({"n":1})).await.unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"{\"n\":\n{\"n\":1}\n");
+
+        let mut previous = fs::read(&current).unwrap();
+        previous.resize(EVENT_FILE_LIMIT as usize, b' ');
+        fs::write(&current, &previous).unwrap();
+        fs::create_dir(&archive).unwrap();
+        assert!(storage.log(&json!({"n":2})).await.is_err());
+        assert_eq!(fs::read(&current).unwrap(), previous);
+        fs::remove_dir(&archive).unwrap();
+        fs::write(&archive, b"old archive").unwrap();
+        storage.log(&json!({"n":2})).await.unwrap();
+        assert_eq!(fs::read(&archive).unwrap(), previous);
+        assert_eq!(fs::read(&current).unwrap(), b"{\"n\":2}\n");
+        previous.extend_from_slice(b"\n{\"n\":2}\n");
+        assert_eq!(storage.read_events().await.unwrap(), previous);
+    }
+
+    #[tokio::test]
     async fn file_names_stay_in_data_directory() {
         let root = tempfile::tempdir().unwrap();
         let storage = Storage::new(root.path().to_owned()).unwrap();
@@ -458,6 +581,7 @@ mod tests {
         fs::create_dir(&legacy).unwrap();
         let records = [
             ("run.json", r#"{"pending":{"kind":"draw"}}"#),
+            ("events.1.jsonl", "{\"message\":\"archive\"}\n"),
             ("events.jsonl", "{\"message\":\"test\"}\n"),
             (
                 "settings.json",
@@ -497,7 +621,11 @@ mod tests {
         let lock = root.path().join("automation.lock");
         fs::write(&lock, json!({"pid":std::process::id()}).to_string()).unwrap();
         assert!(check_legacy_lock(&lock).is_err());
-        fs::write(&lock, b"corrupt").unwrap();
-        assert!(check_legacy_lock(&lock).is_err());
+        for invalid in ["", "corrupt", "{}", r#"{"pid":0}"#] {
+            fs::write(&lock, invalid).unwrap();
+            let error = check_legacy_lock(&lock).unwrap_err();
+            assert!(error.contains(lock.to_str().unwrap()));
+            assert_eq!(fs::read_to_string(&lock).unwrap(), invalid);
+        }
     }
 }

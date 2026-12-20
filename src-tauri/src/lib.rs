@@ -41,14 +41,17 @@ async fn get_state(state: State<'_, Desktop>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn check_update(state: State<'_, Desktop>) -> Result<Option<updates::ReleaseUpdate>, String> {
+async fn check_update(
+    state: State<'_, Desktop>,
+    manual: bool,
+) -> Result<Option<updates::ReleaseUpdate>, String> {
     if state.smoke.enabled() {
         return Ok(Some(updates::ReleaseUpdate {
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
-            latest_version: "9999.0.0".to_owned(),
+            latest_version: if manual { "9999.0.1" } else { "9999.0.0" }.to_owned(),
         }));
     }
-    let (result, checked) = state.updates.check().await;
+    let (result, checked) = state.updates.check(manual).await;
     if checked {
         let (message, level) = match &result {
             Ok(Some(update)) => (format!("发现新版本 {}", update.latest_version), "info"),
@@ -83,7 +86,7 @@ async fn dispatch(
     action: String,
     payload: Value,
 ) -> Result<Value, String> {
-    // 冒烟模式仅保存隔离设置或操作合成关机状态，不调用客户端和系统关机命令。
+    // 冒烟模式仅修改隔离数据，不调用客户端和系统关机命令。
     if state.smoke.enabled() {
         if action == "cancel-shutdown" {
             return state.smoke.cancel_shutdown();
@@ -91,7 +94,13 @@ async fn dispatch(
         if action == "anniversary-refresh" {
             return Ok(serde_json::json!({"ok":true}));
         }
-        if !matches!(action.as_str(), "client-settings" | "app-settings") {
+        if action == "app-settings" && payload["shutdownAfterCompletion"] == true {
+            return Err("模拟保存设置失败".to_owned());
+        }
+        if !matches!(
+            action.as_str(),
+            "client-settings" | "app-settings" | "release-owned"
+        ) {
             return Err("冒烟测试模式不执行客户端操作".to_owned());
         }
     }
@@ -108,6 +117,10 @@ fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
 
 #[tauri::command]
 fn open_data_dir(app: tauri::AppHandle, state: State<'_, Desktop>) -> Result<(), String> {
+    if state.smoke.enabled() {
+        state.smoke.directory_opens.fetch_add(1, Ordering::SeqCst);
+        return Ok(());
+    }
     app.opener()
         .open_path(state.engine.storage.dir().to_string_lossy(), None::<&str>)
         .map_err(|e| e.to_string())
@@ -184,8 +197,8 @@ fn begin_exit(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if engine.busy.load(Ordering::SeqCst) || engine.has_operation() {
-            let confirmed = app
-                .dialog()
+            let (reply, confirmed) = tokio::sync::oneshot::channel();
+            app.dialog()
                 .message("将等待当前请求结束，停止本工具启动的加速，并保存任务与奖品记录。")
                 .title("任务仍在执行，停止后退出？")
                 .kind(MessageDialogKind::Warning)
@@ -193,8 +206,10 @@ fn begin_exit(app: &tauri::AppHandle) {
                     "停止并退出".into(),
                     "继续运行".into(),
                 ))
-                .blocking_show();
-            if !confirmed {
+                .show(move |choice| {
+                    let _ = reply.send(choice);
+                });
+            if !matches!(confirmed.await, Ok(true)) {
                 app.state::<Desktop>()
                     .exit_requested
                     .store(false, Ordering::SeqCst);
@@ -255,8 +270,21 @@ fn menu_action(app: &tauri::AppHandle, id: &str) {
         }
         "quit" => begin_exit(app),
         "about" => {
-            app.dialog().message(format!("AutoBiubiu {}\nTauri · Rust · Svelte\n\n关闭窗口后继续在托盘运行。彻底退出请使用应用或托盘菜单。\n活动及奖品记录仅保存在本机。", env!("CARGO_PKG_VERSION")))
-                .title("关于 AutoBiubiu").show(|_| {});
+            let close = match app.state::<Desktop>().engine.close_behavior() {
+                client_settings::CloseBehavior::Background => {
+                    "关闭窗口后继续在托盘运行。彻底退出请使用应用或托盘菜单。"
+                }
+                client_settings::CloseBehavior::Exit => {
+                    "关闭窗口时退出应用。若任务尚未完成，会先询问确认。"
+                }
+            };
+            app.dialog()
+                .message(format!(
+                    "AutoBiubiu {}\nTauri · Rust · Svelte\n\n{close}\n活动及奖品记录仅保存在本机。",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .title("关于 AutoBiubiu")
+                .show(|_| {});
         }
         _ => {}
     }
@@ -295,7 +323,6 @@ fn install_menus(app: &tauri::App) -> tauri::Result<()> {
         )
         .menu(&tray_menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| menu_action(app, event.id().as_ref()))
         .on_tray_icon_event(|tray, event| {
             if matches!(
                 event,
@@ -382,7 +409,17 @@ fn initialize(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let port = settings.debug_port;
         let backend =
             backend::Backend::new(storage.clone(), port, settings.executable_path.into()).await?;
-        Engine::new(Box::new(backend), storage, port).await
+        let engine = Engine::new(Box::new(backend), storage, port).await?;
+        if smoke.enabled() {
+            // 恢复完毕后才写入模拟记录，避免测试中断退出时尝试停止真实游戏。
+            engine
+                .change(|run| {
+                    run["status"] = serde_json::json!("interrupted");
+                    run["ownedGameId"] = serde_json::json!(42);
+                })
+                .await?;
+        }
+        Ok::<_, String>(engine)
     })
     .map_err(std::io::Error::other)?;
     app.manage(Desktop {
@@ -411,6 +448,24 @@ fn allowed_navigation(url: &url::Url) -> bool {
         && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
 }
 
+fn startup_failed(error: impl std::fmt::Display) -> ! {
+    eprintln!("AutoBiubiu 启动失败：{error}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+        let message: Vec<u16> = error.to_string().encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message.as_ptr(),
+                windows_sys::w!("AutoBiubiu · 启动失败"),
+                MB_ICONERROR,
+            );
+        }
+    }
+    std::process::exit(1);
+}
+
 pub fn run() {
     // 提权辅助进程不初始化窗口、存储和单实例插件。
     if let Some(code) = client_platform::handle_helper_args() {
@@ -430,7 +485,12 @@ pub fn run() {
                 .on_navigation(|_, url| allowed_navigation(url))
                 .build(),
         )
-        .setup(initialize)
+        .setup(|app| {
+            if let Err(error) = initialize(app) {
+                startup_failed(error);
+            }
+            Ok(())
+        })
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
                 smoke::on_loaded(webview);
@@ -483,10 +543,7 @@ pub fn run() {
                 }
             }
         }),
-        Err(error) => {
-            eprintln!("AutoBiubiu 启动失败：{error}");
-            std::process::exit(1);
-        }
+        Err(error) => startup_failed(error),
     }
 }
 

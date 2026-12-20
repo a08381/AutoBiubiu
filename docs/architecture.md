@@ -36,7 +36,7 @@ flowchart LR
 | 桌面命令 | 行为 |
 | --- | --- |
 | `get_state` | 获取当前快照，不隐式连接客户端 |
-| `check_update` | 独立读取 GitHub 最新正式 Release，与应用版本比较，缓存一小时 |
+| `check_update` | 读取 GitHub 最新正式 Release，与应用版本比较。传入 `manual: true` 时直接重新检查 |
 | `open_latest_release` | 打开固定的 AutoBiubiu 最新 Release 页面 |
 | `dispatch` | 分发连接、会员刷新、活动读取、设置保存、任务启停及结果核对 |
 | `detect_client_installations` | 只读识别本机安装，不保存设置 |
@@ -48,6 +48,8 @@ flowchart LR
 启动加载本机缓存，并异步检查一次应用更新，运行期间不定时检查，不连接 biubiu。Cookie 与 CSRF 令牌只驻留 Rust 内存，不进入快照或持久化数据。
 
 界面每 2 秒读取一次桌面快照；定时轮询与操作后的刷新共用同一个请求。搜索和筛选不会清空选择，“全选本列表”只影响当前可见活动。
+
+`dispatch` 中的 `stop-owned` 按本机记录尝试停止加速。用户已确认加速结束时，`release-owned` 要求传入匹配的 `gameId` 和 `confirmed: true`，先保存记录再解除后端占用。待核对的领奖和抽奖继续保留。
 
 ## 周年庆状态与操作
 
@@ -66,6 +68,6 @@ flowchart LR
 
 更新检测由 [updates.rs](../src-tauri/src/updates.rs) 使用独立 HTTP 客户端请求 `https://api.github.com/repos/a08381/AutoBiubiu/releases/latest`，不使用活动会话。更新客户端同时信任内置公开根证书和 Windows 系统根证书，仍校验证书和主机名；活动客户端的证书信任范围不变。请求最多等待 10 秒，响应限制 256 KiB；通过 `semver` 比较 `tag_name` 与编译时 `CARGO_PKG_VERSION`（兼容 `v` 前缀，正确区分 `0.3.10` 与 `0.3.9`），忽略构建元数据，排除草稿、预发布和不合法版本。
 
-界面加载时检查更新，支持代理环境变量和 Windows 系统代理。结果与错误均缓存一小时，缓存到期不会自动请求；每次实际请求的结果会记入「执行日志」和 `data/events.jsonl`，命中缓存不重复记录。离线、GitHub 限流或其他失败不影响本地状态轮询与任务执行。跳转命令不接受外部 URL 参数，始终打开本仓库的 `/releases/latest`。
+界面加载时检查更新，支持代理环境变量和 Windows 系统代理。成功结果缓存一小时，失败后可立即重试。设置页的「检查更新」会跳过缓存。缓存到期后由下次检查刷新。每次实际请求的结果会记入「执行日志」和 `data/events.jsonl`，命中缓存不重复记录。离线、GitHub 限流或其他失败不影响本地状态轮询与任务执行。跳转命令不接受外部 URL 参数，始终打开本仓库的 `/releases/latest`。
 
 有更高的正式版本时，[更新横幅](../src/lib/UpdateBanner.svelte)显示在标题下方，占用正常页面空间，支持浅色/深色主题和关闭，不遮挡任务操作。

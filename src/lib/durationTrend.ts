@@ -83,7 +83,7 @@ export function formatTrendDuration(seconds: number): string {
   const days = Math.floor(totalMinutes / 1440);
   const hours = Math.floor((totalMinutes % 1440) / 60);
   const minutes = totalMinutes % 60;
-  if (days) return `${days} 天 ${hours} 小时`;
+  if (days) return `${days} 天 ${hours} 小时${minutes ? ` ${minutes} 分钟` : ''}`;
   if (hours) return `${hours} 小时 ${minutes} 分钟`;
   return `${minutes} 分钟`;
 }

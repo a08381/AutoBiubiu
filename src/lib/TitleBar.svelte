@@ -4,7 +4,8 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon from './Icon.svelte';
 
-  let { onerror }: { onerror: (error: unknown) => void } = $props();
+  let { onerror, exitOnClose }: { onerror: (error: unknown) => void; exitOnClose: boolean } = $props();
+  const closeLabel = $derived(exitOnClose ? '退出应用' : '关闭到托盘');
   let maximized = $state(false);
   let desktop = $state(false);
 
@@ -33,7 +34,6 @@
       const current = getCurrentWindow();
       if (action === 'minimize') await current.minimize();
       else if (action === 'maximize') await current.toggleMaximize();
-      // 交给现有 CloseRequested 处理，保持关闭到托盘的行为。
       else await current.close();
     } catch (error) { onerror(error); }
   }
@@ -47,6 +47,6 @@
   <div class="window-controls">
     <button type="button" aria-label="最小化" title="最小化" disabled={!desktop} onclick={() => control('minimize')}><Icon name="minimize" size={15} /></button>
     <button type="button" aria-label={maximized ? '还原窗口' : '最大化'} title={maximized ? '还原窗口' : '最大化'} disabled={!desktop} onclick={() => control('maximize')}><Icon name={maximized ? 'restore' : 'maximize'} size={14} /></button>
-    <button type="button" class="window-close" aria-label="关闭到托盘" title="关闭到托盘 · 任务继续运行" disabled={!desktop} onclick={() => control('close')}><Icon name="close" size={17} /></button>
+    <button type="button" class="window-close" aria-label={closeLabel} title={exitOnClose ? closeLabel : '关闭到托盘 · 任务继续运行'} disabled={!desktop} onclick={() => control('close')}><Icon name="close" size={17} /></button>
   </div>
 </header>

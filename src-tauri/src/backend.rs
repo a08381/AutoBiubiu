@@ -1,5 +1,5 @@
 use crate::domain::{self, ORIGIN, ROUTE};
-use crate::entitlement::FreeAccess;
+use crate::entitlement::{FreeAccess, SETTLEMENT_SECONDS};
 use crate::storage::Storage;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{
@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout, Instant};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
@@ -125,6 +127,10 @@ pub(crate) struct ChampionGame {
 pub(crate) struct WinterGame {
     pub(crate) game_id: i64,
     pub(crate) game_name: String,
+    #[serde(skip_serializing)]
+    pub(crate) seconds: f64,
+    #[serde(skip_serializing)]
+    pub(crate) expires_at: i64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -164,6 +170,21 @@ fn winter_task_id_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Str
     Ok(id)
 }
 
+#[async_trait::async_trait]
+pub(crate) trait AccelerationMonitor: Send + Sync {
+    async fn read(&self) -> Result<Value, String>;
+}
+
+#[async_trait::async_trait]
+impl AccelerationMonitor for Mutex<Cdp> {
+    async fn read(&self) -> Result<Value, String> {
+        let raw = self.lock().await.evaluate(STATUS_QUERY).await?;
+        normalize_status(&raw)
+    }
+}
+
+const STATUS_QUERY: &str = r#"window.ipc.send({"command":"get-accelerate-data","data":{}})"#;
+
 pub struct Backend {
     pub activities: Vec<Value>,
     pub mappings: Value,
@@ -177,11 +198,12 @@ pub struct Backend {
     pub client_settings: crate::client_settings::ClientSettings,
     local_http: reqwest::Client,
     public_http: reqwest::Client,
-    cdp: Option<Cdp>,
+    #[cfg(test)]
+    request_base: Option<Url>,
+    cdp: Option<Arc<Mutex<Cdp>>>,
     // Session credentials are deliberately neither serializable nor Debug.
     session: Option<ActivitySession>,
     owned_game_id: Option<i64>,
-    unowned_game_id: Option<i64>,
 }
 
 impl Backend {
@@ -202,25 +224,36 @@ impl Backend {
             .await?;
         let entries = cached_array(&saved, "entries")?
             .iter()
-            .map(clean_entry)
+            .map(|entry| {
+                let mut clean = clean_entry(entry)?;
+                // 旧版手动导入只保存链接和名称，来源不明的同形条目也予以保留。
+                clean["manual"] = json!(entry["manual"].as_bool().unwrap_or_else(|| {
+                    ["activeCoverImg", "startTime", "endTime"]
+                        .iter()
+                        .all(|key| entry.get(key).is_none())
+                }));
+                Ok::<_, String>(clean)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let saved_activities = cached_array(&saved, "activities")?;
         let mut activities = saved_activities.clone();
-        domain::normalize_task_platforms(&mut activities);
         for activity in &activities {
             let id = activity["id"].as_str().ok_or("活动缓存缺少编号")?;
             validate_id(id)?;
-            if !activity["tasks"].is_array() {
+            if !activity["tasks"]
+                .as_array()
+                .is_some_and(|tasks| tasks.iter().all(Value::is_object))
+            {
                 return Err("活动缓存的任务列表格式无效".to_owned());
             }
         }
+        domain::normalize_task_platforms(&mut activities);
         let saved_mappings = storage.read("mappings.json", json!({})).await?;
         if !saved_mappings.is_object() {
             return Err("游戏映射缓存格式无效".to_owned());
         }
         let mut mappings = saved_mappings.clone();
         discard_mobile_mappings(&mut mappings, &activities);
-        let run = storage.read("run.json", json!({})).await?;
         let local_http = http_client(Duration::from_secs(3), false)?;
         let public_http = http_client(HTTP_TIMEOUT, true)?;
         if mappings != saved_mappings {
@@ -247,10 +280,11 @@ impl Backend {
             },
             local_http,
             public_http,
+            #[cfg(test)]
+            request_base: None,
             cdp: None,
             session: None,
-            owned_game_id: positive_integer(&run["ownedGameId"]),
-            unowned_game_id: None,
+            owned_game_id: None,
         })
     }
 
@@ -263,6 +297,10 @@ impl Backend {
         self.anniversary = Value::Null;
     }
 
+    pub fn set_owned_game(&mut self, id: Option<i64>) {
+        self.owned_game_id = id;
+    }
+
     pub async fn save_client_settings(&mut self, payload: &Value) -> Result<Value, String> {
         if self.owned_game_id.is_some() {
             return Err("请先停止工具遗留的加速，再修改客户端设置".into());
@@ -272,7 +310,6 @@ impl Backend {
         self.storage.write("settings.json", &value).await?;
         self.client_settings = settings;
         self.clear_connection();
-        self.unowned_game_id = None;
         Ok(value)
     }
 
@@ -359,7 +396,7 @@ impl Backend {
             self.entries.clone()
         } else {
             let center = self.ipc("get_active_center_info", json!({})).await?;
-            let entries = center_entries(&center)?;
+            let entries = center_entries(&center, &self.entries)?;
             if let Some(first) = entries.first() {
                 self.obtain_session(first["activeLink"].as_str().ok_or("活动链接缺失")?)
                     .await?;
@@ -398,21 +435,21 @@ impl Backend {
     }
 
     pub async fn add_url(&mut self, url: &str) -> Result<(), String> {
-        let id = domain::activity_id(url)?;
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry_id(entry).ok().as_deref() == Some(&id))
-        {
-            return Ok(());
-        }
-        let mut entry = json!({"activeLink":domain::public_url(&id),"activeName":""});
-        let activity = self.public_info(&entry).await?;
-        entry["activeName"] = activity["name"].clone();
+        let link = domain::public_url(&domain::activity_id(url)?);
         let mut entries = self.entries.clone();
         let mut activities = self.activities.clone();
-        entries.push(entry);
-        activities.push(activity);
+        if let Some(entry) = entries.iter_mut().find(|entry| entry["activeLink"] == link) {
+            if entry["manual"] == true {
+                return Ok(());
+            }
+            entry["manual"] = json!(true);
+        } else {
+            let mut entry = json!({"activeLink":link,"activeName":"","manual":true});
+            let activity = self.public_info(&entry).await?;
+            entry["activeName"] = activity["name"].clone();
+            entries.push(entry);
+            activities.push(activity);
+        }
         let updated_at = self.updated_at.clone();
         self.save_catalog(&entries, &activities, &updated_at)
             .await?;
@@ -555,10 +592,20 @@ impl Backend {
         &mut self,
         tasks: &[AnniversaryTask],
     ) -> Result<Option<WinterGame>, String> {
-        let Some(link) = tasks
+        let Some(task) = tasks
             .iter()
-            .find(|task| task.task_code == "winterFreeGame")
-            .and_then(|task| task.target_url.as_deref())
+            .find(|task| task.task_code == "winterFreeGame" && task.status == "TODO")
+        else {
+            return Ok(None);
+        };
+        let requirement = domain::task_requirement(&json!({"type":7,"title":task.name}));
+        if requirement["supported"] != true || requirement["platformId"] != domain::PC_PLATFORM {
+            return Ok(None);
+        }
+        let seconds = requirement["seconds"].as_f64().unwrap();
+        let Some(link) = task
+            .target_url
+            .as_deref()
             .and_then(|url| Url::parse(url).ok())
         else {
             return Ok(None);
@@ -570,32 +617,52 @@ impl Backend {
         else {
             return Ok(None);
         };
-        let response = self
-            .ipc(
-                "get-game-set-by-ids",
-                json!({"gameSetId":game_set_id,"page":1}),
-            )
-            .await?;
-        let games = response["list"].as_array().ok_or("冬促游戏列表格式无效")?;
-        let now = domain::now_ms();
-        Ok(games.iter().find_map(|game| {
-            let info = &game["gameInfo"];
-            let game_id = positive_integer(&info["gameId"])?;
-            game["areaList"].as_array()?.first()?;
-            game["speedupModelList"].as_array()?.first()?;
-            let name = game_name(game);
-            (info["platformId"] == domain::PC_PLATFORM
-                && !name.is_empty()
-                && FreeAccess::from_game(info, false).kind(now).is_some())
-            .then(|| WinterGame {
-                game_id,
-                game_name: name.to_owned(),
-            })
-        }))
+        let mut seen = HashSet::new();
+        let mut page = 1;
+        loop {
+            let response = self
+                .ipc(
+                    "get-game-set-by-ids",
+                    json!({"gameSetId":game_set_id,"page":page}),
+                )
+                .await?;
+            let games = response["list"].as_array().ok_or("冬促游戏列表格式无效")?;
+            let before = seen.len();
+            let now = domain::now_ms();
+            for game in games {
+                let info = &game["gameInfo"];
+                let Some(game_id) = positive_integer(&info["gameId"]) else {
+                    continue;
+                };
+                seen.insert(game_id);
+                let access = FreeAccess::from_game(info, false);
+                let FreeAccess::Limited { end, .. } = access else {
+                    continue;
+                };
+                let name = game_name(game);
+                if info["platformId"] == domain::PC_PLATFORM
+                    && !name.is_empty()
+                    && game["areaList"].get(0).is_some()
+                    && game["speedupModelList"].get(0).is_some()
+                    && access.kind(now, seconds + SETTLEMENT_SECONDS).is_some()
+                {
+                    return Ok(Some(WinterGame {
+                        game_id,
+                        game_name: name.to_owned(),
+                        seconds,
+                        expires_at: end,
+                    }));
+                }
+            }
+            if seen.len() == before {
+                return Ok(None);
+            }
+            page += 1;
+        }
     }
 
     pub async fn status(&mut self) -> Result<Value, String> {
-        let raw = self.ipc("get-accelerate-data", json!({})).await?;
+        let raw = self.evaluate_client(STATUS_QUERY).await?;
         normalize_status(&raw)
     }
 
@@ -604,24 +671,19 @@ impl Backend {
         game_id: i64,
         area_id: Option<i64>,
         platform: i64,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, Arc<dyn AccelerationMonitor>), String> {
         if !domain::supported_platform(platform) {
             return Err("任务平台无效".to_owned());
         }
         if game_id <= 0 || area_id.is_some_and(|id| id <= 0) {
             return Err("游戏或区服编号无效".to_owned());
         }
-        // Engine persists intent before calling us; intent alone must not give us
-        // ownership of acceleration already running before the start request.
-        if self.owned_game_id != Some(game_id) {
-            self.unowned_game_id = Some(game_id);
-        }
         let current = self.status().await?;
         if current["active"] == true {
             if domain::acceleration_matches(&current, game_id, platform, area_id)
                 && self.owned_game_id == Some(game_id)
             {
-                return Ok(current);
+                return Ok((current, self.cdp.as_ref().unwrap().clone()));
             }
             return Err(format!(
                 "正在加速 {}，请先停止当前加速",
@@ -643,7 +705,6 @@ impl Backend {
                 text(&current["gameName"])
             ));
         }
-        self.unowned_game_id = None;
         self.owned_game_id = Some(game_id);
         let result = self.ipc("start-accelerate", payload).await?;
         if result == false {
@@ -658,7 +719,7 @@ impl Backend {
                     .unwrap_or_else(|| "请查看客户端提示".to_owned())
             ));
         }
-        timeout(Duration::from_secs(50), async {
+        let status = timeout(Duration::from_secs(50), async {
             for _ in 0..45 {
                 sleep(Duration::from_secs(1)).await;
                 let status = self.status().await?;
@@ -679,20 +740,16 @@ impl Backend {
             Err("等待加速成功超时，请在客户端检查状态".to_owned())
         })
         .await
-        .map_err(|_| "等待加速成功超时，请在客户端检查状态".to_owned())?
+        .map_err(|_| "等待加速成功超时，请在客户端检查状态".to_owned())??;
+        Ok((status, self.cdp.as_ref().unwrap().clone()))
     }
 
     pub async fn stop_game(&mut self, game_id: i64) -> Result<(), String> {
         if game_id <= 0 {
             return Err("游戏编号无效".to_owned());
         }
-        if self.unowned_game_id == Some(game_id) {
-            return Ok(());
-        }
-        let run = self.storage.read("run.json", json!({})).await?;
-        if self.owned_game_id != Some(game_id)
-            && positive_integer(&run["ownedGameId"]) != Some(game_id)
-        {
+        // 启动时恢复旧记录。本轮引擎提前写入的启动意图不能证明客户端已收到启动请求。
+        if self.owned_game_id != Some(game_id) {
             return Ok(());
         }
         let current = self.status().await?;
@@ -1082,7 +1139,7 @@ impl Backend {
         if cdp.evaluate("!!window.ipc?.send").await? != true {
             return Err("客户端接口版本不兼容".to_owned());
         }
-        self.cdp = Some(cdp);
+        self.cdp = Some(Arc::new(Mutex::new(cdp)));
         self.connection["connected"] = json!(true);
         Ok(())
     }
@@ -1101,15 +1158,14 @@ impl Backend {
         }
         let result = self
             .cdp
-            .as_mut()
+            .as_ref()
             .ok_or("客户端尚未连接")?
+            .lock()
+            .await
             .evaluate(expression)
             .await;
         if result.is_err() {
-            self.cdp = None;
-            self.connection = json!({"connected":false,"loggedIn":false});
-            self.membership = crate::membership::unavailable();
-            self.anniversary = Value::Null;
+            self.clear_connection();
         }
         result
     }
@@ -1227,11 +1283,15 @@ impl Backend {
                 )
                 .await?;
                 if cdp
-                    .evaluate("document.body.innerText.trim()==='AutoBiubiu 连接活动'")
+                    .evaluate("(document.body?.innerText||'').includes('AutoBiubiu 连接活动')")
                     .await?
                     == true
                 {
-                    cdp.evaluate("window.windowManager.close()").await?;
+                    if let Err(error) = cdp.evaluate("window.windowManager.close()").await {
+                        if !matches!(error.as_str(), "biubiu 连接已断开" | "biubiu 调试连接读取失败") {
+                            return Err(error);
+                        }
+                    }
                 }
             }
             Ok::<(), String>(())
@@ -1268,11 +1328,21 @@ impl Backend {
         let url = Url::parse(&format!("{ORIGIN}{ROUTE}{action}"))
             .map_err(|_| ApiError::known("活动地址无效"))?;
         let headers = session.headers(&url, &id)?;
+        #[cfg(test)]
+        let request_url = self
+            .request_base
+            .as_ref()
+            .map(|base| base.join(&format!("{ROUTE}{action}")))
+            .transpose()
+            .map_err(|_| ApiError::known("测试活动地址无效"))?
+            .unwrap_or_else(|| url.clone());
+        #[cfg(not(test))]
+        let request_url = url.clone();
         data["actId"] = Value::Null;
         // No application-level retries: the queue must reconcile any unknown result.
         let response = self
             .public_http
-            .post(url)
+            .post(request_url)
             .headers(headers)
             .json(&data)
             .send()
@@ -1702,24 +1772,36 @@ fn clean_entry(entry: &Value) -> Result<Value, String> {
     Ok(clean)
 }
 
-fn center_entries(result: &Value) -> Result<Vec<Value>, String> {
+fn center_entries(result: &Value, cached: &[Value]) -> Result<Vec<Value>, String> {
     if result["success"] != true || !result["data"].is_object() {
         return Err("活动列表读取失败，请检查登录和网络".to_owned());
     }
     let mut entries = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     for key in ["drawActiveList", "residentActiveList"] {
         if let Some(list) = result["data"].get(key).filter(|v| !v.is_null()) {
             for entry in list.as_array().ok_or("活动入口列表格式无效")? {
                 // Other official campaign types are not template activities.
-                if let Ok(entry) = clean_entry(entry) {
-                    let id = entry_id(&entry)?;
-                    if seen.insert(id) {
-                        entries.push(entry);
+                if let Ok(mut entry) = clean_entry(entry) {
+                    let link = entry["activeLink"].as_str().unwrap();
+                    if seen.contains_key(link) {
+                        continue;
                     }
+                    seen.insert(link.to_owned(), entries.len());
+                    entry["manual"] = json!(false);
+                    entries.push(entry);
                 }
             }
         }
+    }
+    for entry in cached.iter().filter(|entry| entry["manual"] == true) {
+        let link = entry["activeLink"].as_str().unwrap();
+        if let Some(&index) = seen.get(link) {
+            entries[index]["manual"] = json!(true);
+            continue;
+        }
+        seen.insert(link.to_owned(), entries.len());
+        entries.push(entry.clone());
     }
     Ok(entries)
 }
@@ -1739,7 +1821,7 @@ fn validate_id(id: &str) -> Result<(), String> {
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or("")
 }
-fn positive_integer(value: &Value) -> Option<i64> {
+pub(crate) fn positive_integer(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| {
@@ -1895,7 +1977,7 @@ fn start_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     #[test]
@@ -2196,11 +2278,29 @@ mod tests {
         let result = json!({"success":true,"data":{"drawActiveList":[
             {"activeLink":format!("{}&serviceTicket=secret",domain::public_url("a")),"activeName":"A","cookie":"secret"},
             {"activeLink":"https://evil.example/"}],"residentActiveList":[{"activeLink":domain::public_url("a")}]}});
-        let entries = center_entries(&result).unwrap();
+        let entries = center_entries(&result, &[]).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(
             entries[0],
-            json!({"activeLink":domain::public_url("a"),"activeName":"A"})
+            json!({"activeLink":domain::public_url("a"),"activeName":"A","manual":false})
+        );
+        let manual = json!({"activeLink":domain::public_url("b"),"activeName":"B","manual":true});
+        let merged = center_entries(
+            &result,
+            &[
+                json!({"activeLink":domain::public_url("a"),"activeName":"旧名称","manual":true}),
+                manual.clone(),
+                json!({"activeLink":domain::public_url("c"),"manual":false}),
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["activeName"], "A");
+        assert_eq!(merged[0]["manual"], true);
+        assert_eq!(merged[1], manual);
+        assert_eq!(
+            center_entries(&json!({"success":true,"data":{}}), &merged).unwrap(),
+            merged
         );
     }
 
@@ -2265,7 +2365,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn console_start_sends_catalog_platform_and_verifies_the_actual_acceleration() {
+    async fn console_start_verifies_platform_and_stop_respects_a_game_switch() {
         for platform in [8, 9] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -2314,23 +2414,50 @@ mod tests {
                     };
                     ws.send(Message::Text(json!({"id":request["id"],"result":{"result":{"type":"object","value":value}}}).to_string().into())).await.unwrap();
                 }
+                let switched = platform == 9;
+                let replies = if switched {
+                    vec![json!({"code":0,"gameId":99})]
+                } else {
+                    vec![
+                        json!({"code":0,"gameId":42}),
+                        json!(true),
+                        json!({"bytes":0,"msg":""}),
+                    ]
+                };
+                for (index, value) in replies.into_iter().enumerate() {
+                    let message = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                    let request: Value = serde_json::from_str(&message).unwrap();
+                    let expression = text(&request["params"]["expression"]);
+                    if index == 1 {
+                        assert!(expression.contains("s.gameId===42"));
+                        assert!(expression.contains("stop-accelerate"));
+                    } else {
+                        assert_eq!(expression, STATUS_QUERY);
+                    }
+                    let result = json!({"id":request["id"],"result":{"result":{"value":value}}});
+                    ws.send(Message::Text(result.to_string().into()))
+                        .await
+                        .unwrap();
+                }
             });
             let root = tempfile::tempdir().unwrap();
             let storage = Storage::new(root.path().to_owned()).unwrap();
             let mut backend = Backend::new(storage, port, root.path().join("unused.exe"))
                 .await
                 .unwrap();
-            backend.cdp = Some(
+            backend.cdp = Some(Arc::new(Mutex::new(
                 Cdp::connect(
                     &format!("ws://127.0.0.1:{port}/devtools/page/fixture"),
                     port,
                 )
                 .await
                 .unwrap(),
-            );
-            let status = backend.start_game(42, Some(7), platform).await.unwrap();
+            )));
+            let (status, _) = backend.start_game(42, Some(7), platform).await.unwrap();
             assert!(domain::acceleration_matches(&status, 42, platform, Some(7)));
             assert_eq!(backend.owned_game_id, Some(42));
+            backend.stop_game(42).await.unwrap();
+            assert!(backend.owned_game_id.is_none());
             server.await.unwrap();
         }
     }
@@ -2380,14 +2507,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(backend.activities[0]["tasks"][0]["platformId"], 8);
-        backend.cdp = Some(
+        backend.cdp = Some(Arc::new(Mutex::new(
             Cdp::connect(
                 &format!("ws://127.0.0.1:{port}/devtools/page/fixture"),
                 port,
             )
             .await
             .unwrap(),
-        );
+        )));
         backend.resolve_games().await.unwrap();
         assert_eq!(backend.mappings["gta:1"]["gameId"], 800);
         assert_eq!(backend.mappings["gta:1"]["platformId"], 8);
@@ -2466,14 +2593,14 @@ mod tests {
         let mut backend = Backend::new(storage.clone(), port, root.path().join("unused.exe"))
             .await
             .unwrap();
-        backend.cdp = Some(
+        backend.cdp = Some(Arc::new(Mutex::new(
             Cdp::connect(
                 &format!("ws://127.0.0.1:{port}/devtools/page/fixture"),
                 port,
             )
             .await
             .unwrap(),
-        );
+        )));
         backend.resolve_games().await.unwrap();
         assert_eq!(backend.mappings["example:1"]["gameId"], 200);
         assert_eq!(backend.mappings["example:1"]["platformId"], 6);
@@ -2569,7 +2696,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(backend.activities[0]["tasks"][0], pc);
+        let mut normalized_pc = pc;
+        normalized_pc["canConfigure"] = json!(true);
+        assert_eq!(backend.activities[0]["tasks"][0], normalized_pc);
         for index in [1, 2] {
             let task = &backend.activities[0]["tasks"][index];
             let previous = &activities[0]["tasks"][index];
@@ -2579,9 +2708,11 @@ mod tests {
             assert_eq!(task["sharedAcceleration"], "warframe-pc");
         }
         let mobile = &backend.activities[0]["tasks"][1];
+        assert_eq!(mobile["canConfigure"], false);
         assert_eq!(mobile["supported"], false);
         assert_eq!(mobile["reason"], "这是手机端加速任务，PC 客户端不计入");
         let generic = &backend.activities[0]["tasks"][2];
+        assert_eq!(generic["canConfigure"], true);
         assert_eq!(generic["supported"], true);
         assert!(generic.get("reason").is_none());
         assert_eq!(generic["platformId"], 6);
@@ -2601,7 +2732,7 @@ mod tests {
             std::fs::read(root.path().join("run.json")).unwrap(),
             run_bytes
         );
-        assert_eq!(backend.owned_game_id, Some(42));
+        assert_eq!(backend.owned_game_id, None);
         assert!(timeout(Duration::from_millis(50), listener.accept())
             .await
             .is_err());
@@ -2847,15 +2978,26 @@ mod tests {
     async fn new_loads_cache_without_opening_debug_socket_or_saving_credentials() {
         let root = tempfile::tempdir().unwrap();
         let storage = Storage::new(root.path().to_owned()).unwrap();
-        storage.write("activities.json", &json!({"entries":[{"activeLink":domain::public_url("a")}],"activities":[{"id":"a","tasks":[]}],"updatedAt":123})).await.unwrap();
+        storage.write("activities.json", &json!({"entries":[
+            {"activeLink":domain::public_url("a"),"activeName":"旧版导入"},
+            {"activeLink":domain::public_url("b"),"startTime":123},
+            {"activeLink":domain::public_url("c"),"manual":false}
+        ],"activities":[{"id":"a","tasks":[]},{"id":"b","tasks":[]},{"id":"c","tasks":[]}],"updatedAt":123})).await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend = Backend::new(
-            storage,
+        let mut backend = Backend::new(
+            storage.clone(),
             listener.local_addr().unwrap().port(),
             root.path().join("missing.exe"),
         )
         .await
         .unwrap();
+        assert_eq!(backend.entries[0]["manual"], true);
+        assert_eq!(backend.entries[1]["manual"], false);
+        assert_eq!(backend.entries[2]["manual"], false);
+        backend.add_url(&domain::public_url("b")).await.unwrap();
+        let saved = storage.read("activities.json", Value::Null).await.unwrap();
+        assert_eq!(saved["entries"][1]["manual"], true);
+        assert_eq!(saved["entries"].as_array().unwrap().len(), 3);
         assert!(!backend.authenticated);
         assert_eq!(backend.updated_at, 123);
         assert!(backend.session.is_none());
@@ -2881,7 +3023,6 @@ mod tests {
             .write("run.json", &json!({"ownedGameId":42}))
             .await
             .unwrap();
-        backend.unowned_game_id = Some(42);
         backend.stop_game(42).await.unwrap();
         assert!(timeout(Duration::from_millis(50), listener.accept())
             .await
@@ -2947,14 +3088,14 @@ mod tests {
         )
         .await
         .unwrap();
-        backend.cdp = Some(
+        backend.cdp = Some(Arc::new(Mutex::new(
             Cdp::connect(
                 &format!("ws://127.0.0.1:{port}/devtools/page/fixture"),
                 port,
             )
             .await
             .unwrap(),
-        );
+        )));
         backend.connection = json!({"connected":true,"loggedIn":true});
         let membership = backend.refresh_membership().await.unwrap();
         assert_eq!(membership["expiresAt"], 1794499199000_i64);
@@ -2965,9 +3106,13 @@ mod tests {
         assert_eq!(backend.membership, crate::membership::unavailable());
         assert!(!backend.authenticated);
         backend.membership = membership;
+        backend.authenticated = true;
+        backend.anniversary = json!({"tasks":[]});
         assert!(backend.logged_in().await.is_err());
         assert_eq!(backend.membership, crate::membership::unavailable());
         assert_eq!(backend.connection["connected"], false);
+        assert!(!backend.authenticated);
+        assert!(backend.anniversary.is_null());
         server.await.unwrap();
         assert!(!root.path().join("membership.json").exists());
     }
@@ -2994,6 +3139,294 @@ mod tests {
         assert!(timeout(Duration::from_millis(50), destination.accept())
             .await
             .is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn activity_request_sends_session_headers_and_keeps_transport_results_unknown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for (path, status, response_body) in [
+                ("/draw", "200 OK", br#"{"state":{"code":200},"data":{"ok":true}}"#.to_vec()),
+                ("/draw", "200 OK", r#"{"state":{"code":403,"msg":"拒绝"}}"#.as_bytes().to_vec()),
+                ("/draw", "503 Service Unavailable", Vec::new()),
+                ("/draw", "200 OK", b"not-json".to_vec()),
+                ("/getActiveAwardDetail", "200 OK", r#"{"state":{"code":200},"data":{"rightsName":"会员1小时","grantStatus":1}}"#.as_bytes().to_vec()),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut request = String::new();
+                let mut line = String::new();
+                let mut content_length = 0;
+                socket.read_line(&mut line).await.unwrap();
+                request.push_str(&line);
+                loop {
+                    line.clear();
+                    socket.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    request.push_str(&line);
+                }
+                let mut request_body = vec![0; content_length];
+                socket.read_exact(&mut request_body).await.unwrap();
+                let mut socket = socket.into_inner();
+                assert!(request.starts_with(&format!(
+                    "POST /activity/activityTemplate{path} HTTP/1.1"
+                )));
+                let request = request.to_ascii_lowercase();
+                assert!(request.contains("cookie:"));
+                assert!(request.contains("session=good"));
+                assert!(request.contains("csrftoken=token"));
+                assert!(request.contains("x-csrf-token: token"));
+                assert!(request.contains("origin: https://www.biubiu001.com"));
+                assert!(request.contains("referer: https://www.biubiu001.com/activity/a"));
+                assert!(request.contains("content-type: application/json; charset=utf-8"));
+                assert!(request.contains("user-agent:"));
+                let request_data = serde_json::from_slice::<Value>(&request_body).unwrap();
+                assert_eq!(request_data["activityUuid"], "a");
+                assert!(request_data["actId"].is_null());
+                if path == "/getActiveAwardDetail" {
+                    assert_eq!(request_data["inventoryDetailId"], "inventory-42");
+                }
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response_body.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&response_body).await.unwrap();
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = Backend::new(
+            Storage::new(root.path().to_owned()).unwrap(),
+            address.port(),
+            root.path().join("unused.exe"),
+        )
+        .await
+        .unwrap();
+        backend.public_http = http_client(HTTP_TIMEOUT, false).unwrap();
+        backend.request_base = Some(Url::parse(&format!("http://{address}/")).unwrap());
+        backend.session = Some(
+            ActivitySession::new(
+                "fixture",
+                &json!([
+                    {"name":"session","value":"good","domain":"www.biubiu001.com","path":"/"},
+                    {"name":"csrfToken","value":"token","domain":"www.biubiu001.com","path":"/"}
+                ]),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            backend
+                .request("/draw", json!({"activityUuid":"a"}))
+                .await
+                .unwrap()["ok"],
+            true
+        );
+        let rejected = backend
+            .request("/draw", json!({"activityUuid":"a"}))
+            .await
+            .unwrap_err();
+        assert!(rejected.definitive);
+        assert!(rejected.message.contains("403"));
+        let unavailable = backend
+            .request("/draw", json!({"activityUuid":"a"}))
+            .await
+            .unwrap_err();
+        assert!(!unavailable.definitive);
+        assert!(unavailable.message.contains("503"));
+        let malformed = backend
+            .request("/draw", json!({"activityUuid":"a"}))
+            .await
+            .unwrap_err();
+        assert!(!malformed.definitive);
+        assert!(malformed.message.contains("不是有效 JSON"));
+        backend.entries = vec![json!({"activeLink":domain::public_url("a")})];
+        assert_eq!(
+            backend.prize("a", &json!("inventory-42")).await.unwrap(),
+            json!({"rightsName":"会员1小时","grantStatus":1})
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn obtain_session_accepts_extra_webview_text_and_close_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut http_requests = 0;
+            let mut cdp_connections = 0;
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut probe = [0_u8; 512];
+                let length = loop {
+                    let length = socket.peek(&mut probe).await.unwrap();
+                    if length > 0 {
+                        break length;
+                    }
+                    sleep(Duration::from_millis(1)).await;
+                };
+                let request = String::from_utf8_lossy(&probe[..length]);
+                if request.starts_with("GET /json/list") {
+                    http_requests += 1;
+                    let targets = match http_requests {
+                        1 => json!([{"type":"page","url":"http://127.0.0.1/renderer/index.html","webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/renderer")}]),
+                        2 => json!([{"type":"page","url":domain::public_url("a"),"webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/activity")}]),
+                        3 => json!([{"type":"page","url":"http://127.0.0.1/renderer/webview.html","webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/webview")}]),
+                        _ => json!([]),
+                    };
+                    let body = targets.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(), body
+                    );
+                    let mut socket = socket;
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.shutdown().await.unwrap();
+                    continue;
+                }
+                cdp_connections += 1;
+                let connection = cdp_connections;
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while let Some(frame) = ws.next().await {
+                        let request: Value = serde_json::from_str(
+                            &frame.unwrap().into_text().unwrap(),
+                        )
+                        .unwrap();
+                        let method = request["method"].as_str().unwrap_or("");
+                        let expression = request["params"]["expression"].as_str().unwrap_or("");
+                        if connection == 3 && expression.contains("window.windowManager.close") {
+                            let _ = ws.close(None).await;
+                            break;
+                        }
+                        let value = if method == "Network.getCookies" {
+                            json!({"cookies":[
+                                {"name":"session","value":"good","domain":"www.biubiu001.com","path":"/"},
+                                {"name":"csrfToken","value":"token","domain":"www.biubiu001.com","path":"/"}
+                            ]})
+                        } else if connection == 1 && expression.contains("get-user-info") {
+                            json!({"loggedIn":true,"expiresAt":1794499199000_i64,"memberStatus":1})
+                        } else if connection == 3 && expression.contains("includes(") {
+                            json!(true)
+                        } else if connection == 2 && expression.contains("location.origin") {
+                            json!(true)
+                        } else if connection == 2 && expression == "navigator.userAgent" {
+                            json!("fixture")
+                        } else {
+                            json!(true)
+                        };
+                        ws.send(Message::Text(
+                            json!({"id":request["id"],"result":
+                                if method == "Network.getCookies" {
+                                    json!({"cookies":value["cookies"].clone()})
+                                } else {
+                                    json!({"result":{"value":value}})
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let storage = Storage::new(root.path().to_owned()).unwrap();
+        let mut backend = Backend::new(
+            storage,
+            port,
+            root.path().join("unused.exe"),
+        )
+        .await
+        .unwrap();
+        backend.cdp = Some(Arc::new(Mutex::new(
+            Cdp::connect(
+                &format!("ws://127.0.0.1:{port}/devtools/page/renderer"),
+                port,
+            )
+            .await
+            .unwrap(),
+        )));
+        backend.connection = json!({"connected":true,"loggedIn":true});
+        backend.obtain_session(&domain::public_url("a")).await.unwrap();
+        assert!(backend.authenticated);
+        assert!(backend.session.is_some());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn winter_game_searches_next_page_and_stops_on_repeated_results() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let now = domain::now_ms();
+            let free = json!({"gameInfo":{"gameId":42,"platformId":6,"gameName":"限免游戏",
+                "limitFreeInfo":{"startTime":now - 1000,"endTime":now + 60_000}},
+                "areaList":[{}],"speedupModelList":[{}]});
+            let mut unavailable = free.clone();
+            unavailable["gameInfo"]["gameId"] = json!(10);
+            unavailable["gameInfo"]["limitFreeInfo"]["endTime"] = json!(now + 12_000);
+            for (page, game) in [
+                (1, &unavailable),
+                (2, &free),
+                (1, &unavailable),
+                (2, &unavailable),
+            ] {
+                let request: Value =
+                    serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                        .unwrap();
+                let expression = text(&request["params"]["expression"]);
+                assert!(expression.contains("get-game-set-by-ids"));
+                assert!(expression.contains(&format!(r#""page":{page}"#)));
+                ws.send(Message::Text(
+                    json!({"id":request["id"],
+                    "result":{"result":{"value":{"list":[game]}}}})
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = Backend::new(
+            Storage::new(root.path().to_owned()).unwrap(),
+            port,
+            root.path().join("unused.exe"),
+        )
+        .await
+        .unwrap();
+        backend.cdp = Some(Arc::new(Mutex::new(
+            Cdp::connect(
+                &format!("ws://127.0.0.1:{port}/devtools/page/fixture"),
+                port,
+            )
+            .await
+            .unwrap(),
+        )));
+        let tasks: Vec<AnniversaryTask> = serde_json::from_value(json!([{
+            "taskCode":"winterFreeGame","name":"加速任一冬促限免游戏满 10 秒","contributionDays":1,
+            "status":"TODO","targetUrl":"biubiu:command://jump_game_set?gameSetId=12"
+        }]))
+        .unwrap();
+        assert_eq!(
+            backend.winter_game(&tasks).await.unwrap().unwrap().game_id,
+            42
+        );
+        assert!(backend.winter_game(&tasks).await.unwrap().is_none());
         server.await.unwrap();
     }
 
@@ -3036,15 +3469,16 @@ mod tests {
         )
         .await
         .unwrap();
-        backend.cdp = Some(
+        backend.cdp = Some(Arc::new(Mutex::new(
             Cdp::connect(
                 &format!("ws://127.0.0.1:{port}/devtools/page/fixture"),
                 port,
             )
             .await
             .unwrap(),
-        );
+        )));
 
+        let monitor: Arc<dyn AccelerationMonitor> = backend.cdp.as_ref().unwrap().clone();
         for (active, code, game_id) in [
             (false, Value::Null, Value::Null),
             (false, Value::Null, Value::Null),
@@ -3052,7 +3486,7 @@ mod tests {
             (false, json!(200115), Value::Null),
             (false, Value::Null, Value::Null),
         ] {
-            let status = backend.status().await.unwrap();
+            let status = monitor.read().await.unwrap();
             assert_eq!(status["active"], active);
             assert_eq!(status["code"], code);
             assert_eq!(status["gameId"], game_id);

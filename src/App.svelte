@@ -28,8 +28,18 @@
     stopped: '已停止', completed: '本轮执行结束', error: '需要处理', interrupted: '上次运行已中断',
   };
 
+  const actionLabels: Record<DispatchRequest['action'], string> = {
+    connect: '连接客户端', 'client-settings': '保存客户端设置', 'app-settings': '保存应用设置',
+    membership: '刷新会员信息', scan: '刷新活动', search: '搜索游戏', import: '导入活动',
+    mapping: '保存游戏设置', start: '启动所选活动', 'anniversary-start': '启动周年庆任务',
+    'anniversary-refresh': '刷新周年庆', open: '打开活动', reconcile: '重新读取',
+    'stop-owned': '停止遗留加速', 'release-owned': '清除遗留记录', stop: '停止任务', 'cancel-shutdown': '取消关机',
+  };
+
   let snapshot = $state<Snapshot | null>(null);
   let latestUpdate = $state<ReleaseUpdate | null>(null);
+  let checkingUpdate = $state(false);
+  let updateMessage = $state('');
   let dismissedVersion = $state('');
   let selectedIds = $state<string[]>([]);
   let autoClickTasks = $state(false);
@@ -85,6 +95,7 @@
 
   const activities = $derived(snapshot?.activities ?? []);
   const run = $derived(snapshot?.run);
+  const operation = $derived(snapshot?.operation ?? busyAction);
   const shutdownSeconds = $derived(Math.max(0, Math.ceil(((snapshot?.shutdownAt ?? now) - now) / 1000)));
   const selected = $derived(new Set(selectedIds));
   const accountVerified = $derived(Boolean(snapshot?.authenticated) && !publicView);
@@ -163,6 +174,7 @@
         selectedIds = next.activities.filter((activity) => previousSelection.has(activity.id)
           || !knownIds.has(activity.id)).map((activity) => activity.id);
         knownIds = new Set(next.activities.map((activity) => activity.id));
+        if (next.shutdownAt !== snapshot?.shutdownAt) shutdownError = '';
         snapshot = next;
         stateError = '';
         return true;
@@ -197,11 +209,19 @@
     try { window.localStorage.setItem('autobiubiu-theme', value); } catch { /* 存储不可用时仅应用到当前窗口。 */ }
   }
 
-  async function refreshUpdate(): Promise<void> {
+  async function refreshUpdate(manual = false): Promise<void> {
+    checkingUpdate = true;
     try {
-      const update = await checkUpdate();
-      if (mounted) latestUpdate = update;
-    } catch { /* 离线或 GitHub 限流时不打断活动任务。 */ }
+      const update = await checkUpdate(manual);
+      if (!mounted) return;
+      latestUpdate = update;
+      if (manual) dismissedVersion = '';
+      updateMessage = update ? '发现新版本 v' + update.latestVersion : '已是最新正式版';
+    } catch (error) {
+      if (mounted) updateMessage = '检查失败，' + errorMessage(error);
+    } finally {
+      if (mounted) checkingUpdate = false;
+    }
   }
 
   $effect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; });
@@ -467,7 +487,7 @@
 </svelte:head>
 
 <div class="desktop-shell">
-  <TitleBar onerror={(error) => report(error)} />
+  <TitleBar exitOnClose={snapshot?.appSettings.closeBehavior === 'exit'} onerror={(error) => report(error)} />
   <div class="desktop-body">
     <nav class="nav-rail" aria-label="主导航">
       <div class="rail-brand" title="AutoBiubiu"><Icon name="arrow" size={25} /></div>
@@ -502,11 +522,11 @@
         </div>
       </header>
 
-      {#if snapshot?.shutdownAt != null}
+      {#if shutdownSeconds > 0}
         <section class="banner shutdown-banner" role="status" aria-label="自动关机提示">
           <Icon name="power" size={20} />
           <div class="banner-copy">
-            <strong>{shutdownSeconds > 0 ? `将在 ${shutdownSeconds} 秒后关机` : '关机倒计时已结束'}</strong><span>本轮任务已完成，可在关机前取消。</span>
+          <strong>将在 {shutdownSeconds} 秒后关机</strong><span>如需启动新任务，请先取消关机。</span>
             {#if shutdownError}<p class="error" role="alert">{shutdownError}</p>{/if}
           </div>
           <div class="banner-actions">
@@ -622,7 +642,7 @@
                 <input type="checkbox" checked={runBusy ? run?.autoClickTasks : autoClickTasks} disabled={editingLocked}
                   onchange={(event) => { autoClickTasks = event.currentTarget.checked; }} />加速时自动完成点击任务并抽奖
               </label>
-              <button type="button" class="primary full start-button" disabled={editingLocked || !connected || Boolean(run?.pending) || Boolean(run?.ownedGameId) || !selectedIds.length}
+              <button type="button" class="primary full start-button" disabled={editingLocked || shutdownSeconds > 0 || !connected || Boolean(run?.pending) || Boolean(run?.ownedGameId) || !selectedIds.length}
                 onclick={() => mutate({ action: 'start', payload: { ids: [...selectedIds], autoClickTasks } })}><Icon name="play" size={17} />{busyAction === 'start' ? '正在启动…' : '开始所选活动'}</button>
               {#if run?.ownedGameId && !runBusy}
                 <button type="button" class="secondary full" disabled={editingLocked}
@@ -649,11 +669,27 @@
           <div class="records-content" tabindex="0" role="region" aria-label={pageTitles[page]}><RecordList kind={page} {logs} {rewards} /></div>
         </section>
       {:else if page === 'trend'}
-        <DurationTrend history={run?.durationHistory ?? []} />
+        <DurationTrend history={run?.durationHistory ?? []} {now} />
       {:else}
         <section class="settings-page page-enter" aria-labelledby="page-title">
+          {#if run?.ownedGameId && !runBusy}
+            {#key run.ownedGameId}
+              {@const gameId = run.ownedGameId}
+              <form class="setting-row" onsubmit={(event) => {
+                event.preventDefault();
+                void mutate({ action: 'release-owned', payload: { gameId, confirmed: true } });
+              }}>
+                <div class="setting-copy">
+                  <h3>遗留加速</h3>
+                  <p>若旧路径或端口已失效，请先在 biubiu 中停止加速，再清除本机记录。</p>
+                  <label class="confirmation"><input type="checkbox" required disabled={editingLocked} />我已确认游戏 {gameId} 的加速已停止</label>
+                </div>
+                <button type="submit" class="secondary" disabled={editingLocked}>清除遗留记录</button>
+              </form>
+            {/key}
+          {/if}
           <ClientSettingsPanel settings={snapshot?.clientSettings} locked={editingLocked} saving={busyAction === 'client-settings'}
-            lockReason={run?.pending || run?.ownedGameId ? '请先核对待确认记录并停止遗留加速，再修改客户端设置。' : ''}
+            lockReason={run?.pending ? '请先核对上次操作结果，再修改客户端设置。' : run?.ownedGameId ? '停止加速后即可修改客户端设置。' : ''}
             onsave={(settings) => mutate({ action: 'client-settings', payload: settings })} />
           <h2 class="settings-section-title">个性化</h2>
           <div class="setting-row"><span class="setting-icon"><Icon name="sun" size={21} /></span><div class="setting-copy"><h3>外观</h3><p>选择喜欢的颜色，设置会自动保存在本机。</p></div>
@@ -664,12 +700,22 @@
             </div>
           </div>
           <h2 class="settings-section-title">应用与数据</h2>
+          <div class="setting-row">
+            <span class="setting-icon"><Icon name="refresh" size={21} /></span>
+            <div class="setting-copy"><h3>应用更新</h3><p role="status">{checkingUpdate ? '正在检查更新…' : updateMessage}</p></div>
+            <button type="button" class="secondary" disabled={checkingUpdate} onclick={() => refreshUpdate(true)}>检查更新</button>
+          </div>
           <div class="setting-row"><span class="setting-icon"><Icon name="folder" size={21} /></span><div class="setting-copy"><h3>本机记录目录</h3><p class="data-directory">{snapshot?.dataDir || '正在读取目录…'}</p></div><button type="button" class="secondary" disabled={utilityBusy !== null} onclick={() => utility('directory')}>打开目录</button></div>
           <div class="setting-row"><span class="setting-icon"><Icon name="power" size={21} /></span><div class="setting-copy"><h3 id="shutdown-label">任务完成后自动关机</h3><p>本轮正常完成、停止加速并保存记录后，调用 shutdown.exe /s /t 30，30 秒后关机；手动停止、出错或任务未执行时不触发。</p></div>
             <label class="switch-control" aria-label="任务完成后自动关机">
               <input type="checkbox" aria-labelledby="shutdown-label" checked={snapshot?.appSettings.shutdownAfterCompletion ?? false}
                 disabled={!snapshot || Boolean(stateError) || busyAction !== null || utilityBusy === 'exit'}
-                onchange={(event) => { if (snapshot) void saveAppSettings({ ...snapshot.appSettings, shutdownAfterCompletion: event.currentTarget.checked }); }} />
+                onchange={(event) => {
+                  if (!snapshot) return;
+                  const shutdownAfterCompletion = event.currentTarget.checked;
+                  event.currentTarget.checked = snapshot.appSettings.shutdownAfterCompletion;
+                  void saveAppSettings({ ...snapshot.appSettings, shutdownAfterCompletion });
+                }} />
               <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
             </label>
           </div>
@@ -697,7 +743,7 @@
     </main>
   </div>
   <footer class="statusbar"><span class="statusbar-message" role="status"><span class="status-dot" class:active={runBusy}></span>
-    {#if snapshot?.operation || busyAction}正在{snapshot?.operation || ({ connect: '连接客户端', 'client-settings': '保存客户端设置', 'app-settings': '保存应用设置', membership: '刷新会员信息', scan: '刷新活动', search: '搜索游戏', import: '导入活动', mapping: '保存设置', start: '启动所选活动', 'anniversary-start': '启动周年庆任务', 'anniversary-refresh': '刷新周年庆', open: '打开活动', reconcile: '重新读取', 'stop-owned': '停止遗留加速' } as Record<string, string>)[busyAction ?? ''] || '处理请求'}…{:else}{runTitle}{/if}</span>
+    {#if operation}正在{actionLabels[operation] ?? '处理请求'}…{:else}{runTitle}{/if}</span>
     {#if page !== 'activities' && page !== 'anniversary' && runBusy}<button type="button" class="status-stop" disabled={stopDisabled} onclick={stopTasks}>停止任务</button>{/if}
     <span class="statusbar-update">{page === 'anniversary' ? '北京时间' : snapshot?.updatedAt ? `更新于 ${formatTime(snapshot.updatedAt)}` : '尚未更新活动'}<span class="statusbar-zone"> · Asia/Shanghai</span></span>
   </footer>

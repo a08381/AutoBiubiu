@@ -9,6 +9,9 @@ node_modules/
 coverage/
 *.tsbuildinfo
 
+REVIEWS.md
+LOCALS.md
+
 # Local activity data, verification output and historical samples
 data/
 /legacy-archive/

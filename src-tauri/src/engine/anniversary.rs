@@ -1,7 +1,7 @@
 use super::{prize_name, Engine, Mutation, RunStart};
 use crate::{
     backend::{AnniversaryProgress, AnniversaryTask, WinterTaskId},
-    domain::{now_ms, task_requirement, PC_PLATFORM},
+    domain::{now_ms, PC_PLATFORM},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -180,14 +180,13 @@ impl Engine {
         let Some(game) = progress.winter_game.as_ref() else {
             return Ok(Some("暂无可用的冬促限免 PC 游戏"));
         };
-        let requirement = task_requirement(&json!({"type":7,"title":task.name}));
-        if requirement["supported"] != true || requirement["platformId"] != PC_PLATFORM {
-            return Ok(Some("无法识别冬促加速时长或平台"));
-        }
         if self.service.lock().await.status().await?["active"] == true {
             return Ok(Some("客户端已有加速，本轮跳过冬促计时"));
         }
-        let seconds = &requirement["seconds"];
+        let seconds = game.seconds;
+        if (game.expires_at - now_ms()) as f64 <= (seconds + self.buffer) * 1000.0 {
+            return Ok(Some("冬促限免剩余时间不足以完成任务和结算"));
+        }
         let group = json!({
             "id":"anniversary", "anniversary":true, "gameId":game.game_id,
             "gameName":game.game_name,"platformId":PC_PLATFORM,"seconds":seconds
