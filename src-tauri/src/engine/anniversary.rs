@@ -1,7 +1,8 @@
-use super::{prize_name, Engine, Mutation, RunStart};
+use super::state::{PrizeRecord, RecordTime};
+use super::{prize_name, Engine, Mutation, OperationId, RunStart};
 use crate::{
     backend::{AnniversaryProgress, AnniversaryTask, WinterTaskId},
-    domain::{now_ms, PC_PLATFORM},
+    domain::{now_ms, AccessKind, PlannedTask, RecordField, TaskGroup, PC_PLATFORM},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -55,8 +56,13 @@ enum Confirmation<'a> {
     Draw(u64),
 }
 
-fn api(name: &str, data: Value) -> Mutation {
-    Mutation::Anniversary {
+pub(super) struct AnniversaryRequest {
+    pub(super) command: &'static str,
+    pub(super) data: Value,
+}
+
+fn api(name: &str, data: Value) -> AnniversaryRequest {
+    AnniversaryRequest {
         command: "anniversary_api",
         data: json!({"api":name,"data":data}),
     }
@@ -82,29 +88,43 @@ impl Engine {
         &self,
         title: &str,
         confirmation: Confirmation<'_>,
-        operation: Mutation,
+        request: AnniversaryRequest,
     ) -> Result<AnniversaryProgress, String> {
         // 心声和报名参数只交给客户端，待核对记录只保存定位任务需要的字段。
-        let mut marker =
-            json!({"activityId":"anniversary","activityName":"biubiu 周年庆","taskName":title});
-        marker["taskId"] = match confirmation {
-            Confirmation::Task { code, .. } => json!(code),
-            Confirmation::Ticket(id) => json!(id),
+        let (task_id, before_tickets) = match &confirmation {
+            Confirmation::Task { code, .. } => (OperationId::Text((*code).to_owned()), None),
+            Confirmation::Ticket(id) => (
+                match id {
+                    WinterTaskId::Number(id) => OperationId::Number(id.clone()),
+                    WinterTaskId::Text(id) => OperationId::Text(id.clone()),
+                },
+                None,
+            ),
             Confirmation::Draw(before) => {
-                marker["beforeTickets"] = json!(before);
-                json!("winterSaleBuy")
+                (OperationId::Text("winterSaleBuy".to_owned()), Some(*before))
             }
         };
-        self.change(|run| run["message"] = json!(format!("正在执行：{title}")))
+        self.change(|run| run.message = format!("正在执行：{title}"))
             .await?;
-        let response = self.mutation(operation, marker).await?;
+        let response = self
+            .mutation(Mutation::Anniversary {
+                request,
+                task_id,
+                task_name: title,
+                before_tickets,
+            })
+            .await?;
         if let Confirmation::Draw(before) = confirmation {
             // 先保存服务端返回的奖品；补读失败仍保留 pending，不能重抽。
             self.change(|run| {
-                run["results"].as_array_mut().unwrap().push(json!({
-                    "activityId":"anniversary", "activityName":"周年庆 · 冬促心愿",
-                    "time":now_ms(), "prizeName":prize_name(&response), "beforeTickets":before
-                }));
+                run.results.push(PrizeRecord {
+                    activity_id: RecordField::Value("anniversary".to_owned()),
+                    activity_name: RecordField::Value("周年庆 · 冬促心愿".to_owned()),
+                    time: RecordField::Value(RecordTime::Milliseconds(now_ms())),
+                    prize_name: RecordField::Value(prize_name(&response).to_owned()),
+                    before_tickets: RecordField::Value(before),
+                    ..PrizeRecord::default()
+                });
             })
             .await?;
         }
@@ -153,12 +173,15 @@ impl Engine {
             if let Some((source, name)) =
                 reward.filter(|_| !matches!(confirmation, Confirmation::Draw(_)))
             {
-                run["results"].as_array_mut().unwrap().push(json!({
-                    "activityId":"anniversary", "activityName":format!("周年庆 · {source}"),
-                    "time":now_ms(), "prizeName":name
-                }));
+                run.results.push(PrizeRecord {
+                    activity_id: RecordField::Value("anniversary".to_owned()),
+                    activity_name: RecordField::Value(format!("周年庆 · {source}")),
+                    time: RecordField::Value(RecordTime::Milliseconds(now_ms())),
+                    prize_name: RecordField::Value(name.to_owned()),
+                    ..PrizeRecord::default()
+                });
             }
-            run["pending"] = Value::Null;
+            run.pending = None;
         })
         .await?;
         let message = match reward {
@@ -173,7 +196,17 @@ impl Engine {
         &self,
         progress: &mut AnniversaryProgress,
     ) -> Result<Option<&'static str>, String> {
-        let Some(task) = progress.todo("winterFreeGame") else {
+        let daily_acceleration_status = progress
+            .winter
+            .tasks
+            .iter()
+            .find(|task| task.kind == 14)
+            .map(|task| task.status);
+        let daily_acceleration_pending = daily_acceleration_status == Some(1);
+        let daily_acceleration_confirmed = matches!(daily_acceleration_status, Some(2 | 3));
+        let Some(task) = progress.task("winterFreeGame").filter(|task| {
+            daily_acceleration_pending || (!daily_acceleration_confirmed && task.status == "TODO")
+        }) else {
             return Ok(None);
         };
         self.assert_running().await?;
@@ -187,25 +220,49 @@ impl Engine {
         if (game.expires_at - now_ms()) as f64 <= (seconds + self.buffer) * 1000.0 {
             return Ok(Some("冬促限免剩余时间不足以完成任务和结算"));
         }
-        let group = json!({
-            "id":"anniversary", "anniversary":true, "gameId":game.game_id,
-            "gameName":game.game_name,"platformId":PC_PLATFORM,"seconds":seconds
-        });
-        let tasks = vec![
-            json!({"key":task.task_code,"activityId":"anniversary","activityName":"biubiu 周年庆",
-            "taskId":task.task_code,"title":task.name,"seconds":seconds}),
-        ];
-        self.change(|run| run["message"] = json!("正在累计冬促限免游戏加速时长"))
+        let tasks = vec![PlannedTask {
+            key: task.task_code.clone(),
+            activity_id: "anniversary".to_owned(),
+            activity_name: RecordField::Value("biubiu 周年庆".to_owned()),
+            task_id: OperationId::Text(task.task_code.clone()),
+            title: RecordField::Value(task.name.clone()),
+            seconds: serde_json::Number::from_f64(seconds).unwrap(),
+            status: RecordField::Missing,
+            manual: RecordField::Missing,
+            end_time: RecordField::Missing,
+            click_reward: RecordField::Missing,
+            extra: Default::default(),
+        }];
+        let group = TaskGroup {
+            id: "anniversary".to_owned(),
+            anniversary: RecordField::Value(true),
+            game_id: game.game_id,
+            game_name: RecordField::Value(game.game_name.clone()),
+            platform_id: RecordField::Value(PC_PLATFORM),
+            seconds: serde_json::Number::from_f64(seconds).unwrap(),
+            tasks: tasks.clone(),
+            area_id: RecordField::Missing,
+            access: RecordField::Missing,
+            extra: Default::default(),
+        };
+        self.change(|run| run.message = "正在累计冬促限免游戏加速时长".to_owned())
             .await?;
         let finished = self
-            .execute_group(&group, tasks, "limited-free", &mut VecDeque::new())
+            .execute_group(&group, tasks, AccessKind::LimitedFree, &mut VecDeque::new())
             .await?;
-        self.change(|run| run["group"] = Value::Null).await?;
+        self.change(|run| run.group = None).await?;
         self.assert_running().await?;
         *progress = self.anniversary_progress().await?;
-        if !progress
+        let task_done = progress
             .task("winterFreeGame")
-            .is_some_and(|task| task.status == "DONE")
+            .is_some_and(|task| task.status == "DONE");
+        let daily_acceleration_confirmed = progress
+            .winter
+            .tasks
+            .iter()
+            .any(|task| task.kind == 14 && matches!(task.status, 2 | 3));
+        if (!task_done && !daily_acceleration_confirmed)
+            || (daily_acceleration_pending && !daily_acceleration_confirmed)
         {
             return Ok(Some(if finished {
                 "服务器尚未确认冬促时长，请稍后刷新"
@@ -222,22 +279,16 @@ impl Engine {
         progress: &mut AnniversaryProgress,
         kind: i64,
     ) -> Result<(), String> {
-        let Some(task) = progress
-            .winter
-            .tasks
-            .iter()
-            .find(|task| task.kind == kind && matches!(task.status, 1 | 2))
-        else {
+        let Some(task) = progress.winter.tasks.iter().find(|task| {
+            task.kind == kind
+                && if kind == 14 {
+                    task.status == 2
+                } else {
+                    matches!(task.status, 1 | 2)
+                }
+        }) else {
             return Ok(());
         };
-        if kind == 14
-            && task.status == 1
-            && !progress
-                .task("winterFreeGame")
-                .is_some_and(|task| task.status == "DONE")
-        {
-            return Ok(());
-        }
         let Some(id) = &task.task_id else {
             return Ok(());
         };
@@ -269,7 +320,7 @@ impl Engine {
                 return Err("所选专线游戏已不可用，请重新选择".into());
             }
         }
-        *start = Some(self.begin_run(Value::Null, "正在核对周年庆任务").await?);
+        *start = Some(self.begin_run(None, "正在核对周年庆任务").await?);
         for code in [
             "growthStory",
             "yearReview",
@@ -289,7 +340,7 @@ impl Engine {
                         )
                         .await?;
                     medal = Some(super::text(&info, "name")?.to_owned());
-                    Mutation::Anniversary {
+                    AnniversaryRequest {
                         command: "anniversary_reveal_task_complete",
                         data: json!({}),
                     }

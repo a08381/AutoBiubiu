@@ -425,8 +425,8 @@ fn initialize(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             // 恢复完毕后才写入模拟记录，避免测试中断退出时尝试停止真实游戏。
             engine
                 .change(|run| {
-                    run["status"] = serde_json::json!("interrupted");
-                    run["ownedGameId"] = serde_json::json!(42);
+                    run.status = engine::RunStatus::Interrupted;
+                    run.owned_game_id = Some(42);
                 })
                 .await?;
         }
