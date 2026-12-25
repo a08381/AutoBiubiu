@@ -11,6 +11,11 @@ struct Fixture {
     events: Vec<String>,
     starts: Vec<(i64, Option<i64>, i64)>,
     claims: Vec<(String, Value)>,
+    claims_while_active: Vec<bool>,
+    successful_winter_claims: usize,
+    winter_task_kind: Option<i64>,
+    winter_task_status: Option<i64>,
+    allow_daily_claim_before_ready: bool,
     acceleration: Value,
     claim_error: Option<ApiError>,
     claim_error_task: Option<Value>,
@@ -50,6 +55,11 @@ impl Mock {
                 events: Vec::new(),
                 starts: Vec::new(),
                 claims: Vec::new(),
+                claims_while_active: Vec::new(),
+                successful_winter_claims: 0,
+                winter_task_kind: None,
+                winter_task_status: None,
+                allow_daily_claim_before_ready: false,
                 acceleration: json!({"gameId":42,"gameName":"测试游戏"}),
                 claim_error: None,
                 claim_error_task: None,
@@ -132,7 +142,19 @@ impl Service for MockService {
             .anniversary_pages
             .pop_front()
             .ok_or("模拟周年庆刷新失败")?;
+        data.winter_task_kind = page["winter"]["tasks"][0]["type"].as_i64();
+        data.winter_task_status = page["winter"]["tasks"][0]["status"].as_i64();
         Ok(serde_json::from_value(page).unwrap())
+    }
+    async fn refresh_winter_sale(&mut self) -> Result<WinterSale, String> {
+        let mut data = self.0.data.lock().unwrap();
+        let page = data
+            .anniversary_pages
+            .pop_front()
+            .ok_or("模拟周年庆刷新失败")?;
+        data.winter_task_kind = page["winter"]["tasks"][0]["type"].as_i64();
+        data.winter_task_status = page["winter"]["tasks"][0]["status"].as_i64();
+        Ok(serde_json::from_value(page["winter"].clone()).unwrap())
     }
     async fn anniversary_ipc(&mut self, command: &str, data: Value) -> Result<Value, ApiError> {
         let mut fixture = self.0.data.lock().unwrap();
@@ -142,9 +164,23 @@ impl Service for MockService {
             fixture
                 .claims
                 .push(("anniversary".to_owned(), data["data"]["taskId"].clone()));
+            let active = fixture.active;
+            fixture.claims_while_active.push(active);
+            let ready = match fixture.winter_task_kind {
+                Some(12) => matches!(fixture.winter_task_status, Some(1 | 2)),
+                Some(14) if fixture.allow_daily_claim_before_ready => true,
+                Some(14) => fixture.winter_task_status == Some(2),
+                _ => false,
+            };
+            if !ready {
+                return Err(ApiError::known("模拟冬促任务暂不可领取"));
+            }
         }
         if let Some(error) = &fixture.claim_error {
             return Err(error.clone());
+        }
+        if api == "anniversaryV2.winterSale.task.claim" {
+            fixture.successful_winter_claims += 1;
         }
         Ok(match api {
             "nameplate_status" => json!({"name":"纪念奖章"}),

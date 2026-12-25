@@ -13,6 +13,7 @@ async fn anniversary_uses_real_timer_claims_once_and_skips_completed_or_unselect
         page["winter"]["tasks"][0]["status"] = json!(2);
         pages.push_back(page.clone());
         page["winter"]["tasks"][0]["status"] = json!(3);
+        pages.push_back(page.clone());
         page["winter"]["lotteryTicket"] = json!(2);
         pages.push_back(page.clone());
         page["tasks"][1]["status"] = json!("DONE");
@@ -58,8 +59,9 @@ async fn anniversary_uses_real_timer_claims_once_and_skips_completed_or_unselect
         [
             "membership",
             "start",
-            "stop",
             "anniversaryV2.winterSale.task.claim",
+            "anniversaryV2.winterSale.task.claim",
+            "stop",
             "anniversaryV2.winterSale.draw",
             "anniversaryV2.winterSale.draw",
             "membership",
@@ -67,6 +69,157 @@ async fn anniversary_uses_real_timer_claims_once_and_skips_completed_or_unselect
             "membership"
         ]
     );
+}
+
+#[tokio::test]
+async fn anniversary_waits_for_daily_acceleration_to_become_claimable() {
+    let root = tempfile::tempdir().unwrap();
+    let mock = Mock::new(3, 0);
+    let mut progress = anniversary_page();
+    {
+        let mut fixture = mock.data.lock().unwrap();
+        fixture.anniversary_pages.push_back(progress.clone());
+        progress["tasks"][0]["status"] = json!("DONE");
+        fixture.anniversary_pages.push_back(progress.clone());
+        progress["winter"]["tasks"][0]["status"] = json!(2);
+        fixture.anniversary_pages.push_back(progress.clone());
+        progress["winter"]["tasks"][0]["status"] = json!(3);
+        fixture.anniversary_pages.push_back(progress.clone());
+        fixture.anniversary_pages.push_back(progress);
+    }
+
+    let mut engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+    let settings = Arc::get_mut(&mut engine).unwrap();
+    settings.buffer = 0.0;
+    settings.tick = Duration::from_millis(1);
+
+    assert!(
+        engine
+            .run_worker(Queue::Anniversary(
+                AnniversaryOptions::parse(json!({"draw":false})).unwrap()
+            ))
+            .await
+    );
+    assert!(mock.data.lock().unwrap().successful_winter_claims == 1);
+    assert!(mock
+        .data
+        .lock()
+        .unwrap()
+        .claims_while_active
+        .iter()
+        .all(|active| *active));
+    assert!(engine.snapshot().await["run"]["pending"].is_null());
+}
+
+#[tokio::test]
+async fn daily_acceleration_uses_a_mapped_pc_game_when_winter_free_game_is_done() {
+    let root = tempfile::tempdir().unwrap();
+    let mock = Mock::new(1, 0);
+    let engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+
+    let (game, access) = engine
+        .daily_acceleration_group(300.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(game.game_id, 42);
+    assert_eq!(game.platform_id.value(), Some(&crate::domain::PC_PLATFORM));
+    assert!(matches!(access, AccessKind::Member));
+
+    let (group, tasks) =
+        Engine::anniversary_acceleration_group(game, "winterDailyAcceleration", "每日加速", 300.0);
+    assert_eq!(group.anniversary.value(), Some(&true));
+    assert_eq!(group.seconds.as_f64(), Some(300.0));
+    assert_eq!(tasks[0].task_id.as_str(), Some("winterDailyAcceleration"));
+}
+
+#[tokio::test]
+async fn anniversary_starts_a_mapped_game_for_daily_acceleration_without_a_winter_free_game() {
+    let root = tempfile::tempdir().unwrap();
+    let mock = Mock::new(1, 0);
+    let mut progress = anniversary_page();
+    progress["tasks"][0]["status"] = json!("DONE");
+    progress["winterGame"] = Value::Null;
+    {
+        let mut fixture = mock.data.lock().unwrap();
+        fixture.anniversary_pages.push_back(progress.clone());
+        progress["winter"]["tasks"][0]["status"] = json!(2);
+        fixture.anniversary_pages.push_back(progress.clone());
+        progress["winter"]["tasks"][0]["status"] = json!(3);
+        fixture.anniversary_pages.push_back(progress);
+    }
+    let mut engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+    Arc::get_mut(&mut engine).unwrap().tick = Duration::from_millis(1);
+    let worker = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .run_worker(Queue::Anniversary(
+                    AnniversaryOptions::parse(json!({"draw":false})).unwrap(),
+                ))
+                .await
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while mock.data.lock().unwrap().claims.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        mock.data.lock().unwrap().starts,
+        [(42, None, crate::domain::PC_PLATFORM)]
+    );
+    assert_eq!(mock.data.lock().unwrap().claims_while_active, [true]);
+    assert!(mock.events().iter().any(|event| event == "start"));
+    engine.cancelled.store(true, Ordering::SeqCst);
+    engine.wake.notify_one();
+    assert!(!worker.await.unwrap());
+    assert!(mock.events().iter().any(|event| event == "stop"));
+}
+
+#[tokio::test]
+async fn daily_acceleration_claim_is_attempted_while_running_and_stops_when_accepted() {
+    let root = tempfile::tempdir().unwrap();
+    let mock = Mock::new(1, 0);
+    let mut progress = anniversary_page();
+    progress["tasks"][0]["status"] = json!("DONE");
+    progress["winterGame"] = Value::Null;
+    let mut claimed = progress.clone();
+    claimed["winter"]["tasks"][0]["status"] = json!(3);
+    {
+        let mut fixture = mock.data.lock().unwrap();
+        fixture.allow_daily_claim_before_ready = true;
+        fixture
+            .anniversary_pages
+            .extend([progress.clone(), claimed.clone(), claimed]);
+    }
+
+    let mut engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+    Arc::get_mut(&mut engine).unwrap().tick = Duration::from_millis(25);
+    let completed = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.run_worker(Queue::Anniversary(
+            AnniversaryOptions::parse(json!({"draw":false})).unwrap(),
+        )),
+    )
+    .await
+    .unwrap();
+
+    assert!(completed);
+    assert_eq!(mock.data.lock().unwrap().claims_while_active, [true]);
+    assert_eq!(mock.data.lock().unwrap().successful_winter_claims, 1);
+    let events = mock.events();
+    let started = events.iter().position(|event| event == "start").unwrap();
+    let claimed = events
+        .iter()
+        .position(|event| event == "anniversaryV2.winterSale.task.claim")
+        .unwrap();
+    let stopped = events.iter().position(|event| event == "stop").unwrap();
+    assert!(started < claimed && claimed < stopped);
+    assert!(engine.snapshot().await["run"]["pending"].is_null());
 }
 
 #[tokio::test]

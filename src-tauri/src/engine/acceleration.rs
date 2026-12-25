@@ -7,6 +7,7 @@ impl Engine {
         mut pending: Vec<PlannedTask>,
         kind: AccessKind,
         click_tasks: &mut VecDeque<PlannedTask>,
+        stop_after: Option<&Notify>,
     ) -> Result<bool, String> {
         self.assert_running().await?;
         let (id, platform) = group_game(group);
@@ -69,7 +70,21 @@ impl Engine {
             if let Some(task) = click_tasks.pop_front() {
                 completed &= self.collect_during_acceleration(&task, &mut clock).await?;
             } else {
-                tokio::select! { _ = tokio::time::sleep(self.tick.saturating_sub(clock.mono.elapsed())) => {}, _ = self.wake.notified() => {} }
+                if let Some(stop_after) = stop_after {
+                    tokio::select! {
+                        _ = tokio::time::sleep(self.tick.saturating_sub(clock.mono.elapsed())) => {},
+                        _ = self.wake.notified() => {},
+                        _ = stop_after.notified() => {
+                            self.sample_acceleration(&mut clock).await?;
+                            return Ok(completed);
+                        },
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(self.tick.saturating_sub(clock.mono.elapsed())) => {},
+                        _ = self.wake.notified() => {},
+                    }
+                }
             }
             self.sample_acceleration(&mut clock).await?;
             for i in (0..pending.len()).rev() {

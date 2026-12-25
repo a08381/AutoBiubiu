@@ -109,6 +109,10 @@ impl Service for SmokeService {
         Err("冒烟服务不模拟周年庆客户端".into())
     }
 
+    async fn refresh_winter_sale(&mut self) -> Result<crate::backend::WinterSale, String> {
+        Err("冒烟服务不模拟周年庆客户端".into())
+    }
+
     async fn status(&mut self) -> Result<Value, String> {
         Ok(json!({"active":false}))
     }

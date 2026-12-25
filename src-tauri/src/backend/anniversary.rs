@@ -122,6 +122,17 @@ fn winter_task_id_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Str
 }
 
 impl Backend {
+    pub(crate) async fn refresh_winter_sale(&mut self) -> Result<WinterSale, String> {
+        let winter: WinterSale = self
+            .anniversary_api("anniversaryV2.winterSale.page.get")
+            .await?;
+        if self.anniversary.is_object() {
+            self.anniversary["winter"] =
+                serde_json::to_value(&winter).map_err(|_| "冬促子活动数据格式无效".to_owned())?;
+        }
+        Ok(winter)
+    }
+
     pub(crate) async fn refresh_anniversary(&mut self) -> Result<AnniversaryProgress, String> {
         self.anniversary = Value::Null;
         if self.connection["connected"] != true {

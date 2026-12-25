@@ -1,5 +1,5 @@
 use crate::{
-    backend::{AccelerationMonitor, AnniversaryProgress, ApiError, Backend},
+    backend::{AccelerationMonitor, AnniversaryProgress, ApiError, Backend, WinterSale},
     client_settings::{AppSettings, CloseBehavior},
     domain::{
         build_plan_from_cache, day_key, now_ms, valid_interval, AccessKind, MappingCache,
@@ -138,6 +138,7 @@ pub(crate) trait Service: Send {
     async fn connect_session(&mut self, id: &str) -> Result<(), String>;
     async fn refresh(&mut self, id: &str) -> Result<Value, String>;
     async fn refresh_anniversary(&mut self) -> Result<AnniversaryProgress, String>;
+    async fn refresh_winter_sale(&mut self) -> Result<WinterSale, String>;
     async fn status(&mut self) -> Result<Value, String>;
     async fn refresh_membership(&mut self) -> Result<Value, String>;
     async fn free_catalog(&mut self) -> Result<HashSet<i64>, String>;
@@ -215,6 +216,9 @@ impl Service for Backend {
     }
     async fn refresh_anniversary(&mut self) -> Result<AnniversaryProgress, String> {
         Backend::refresh_anniversary(self).await
+    }
+    async fn refresh_winter_sale(&mut self) -> Result<WinterSale, String> {
+        Backend::refresh_winter_sale(self).await
     }
     async fn status(&mut self) -> Result<Value, String> {
         Backend::status(self).await

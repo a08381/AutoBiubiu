@@ -19,7 +19,7 @@ mod client;
 mod mapping;
 #[cfg(test)]
 use anniversary::anniversary_data;
-pub(crate) use anniversary::{AnniversaryProgress, AnniversaryTask, WinterTaskId};
+pub(crate) use anniversary::{AnniversaryProgress, AnniversaryTask, WinterSale, WinterTaskId};
 #[cfg(test)]
 use client::{api_data, local_websocket_url, percent_decode};
 use client::{bounded_body, http_client, read_active_info, ActivitySession, Cdp};

@@ -1,7 +1,36 @@
 use super::*;
 
+pub(super) struct MutationFailure {
+    pub(super) message: String,
+    pub(super) definitive: bool,
+}
+
+impl From<String> for MutationFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            definitive: false,
+        }
+    }
+}
+
+impl From<&str> for MutationFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 impl Engine {
     pub(super) async fn mutation(&self, operation: Mutation<'_>) -> Result<Value, String> {
+        self.mutation_with_failure(operation)
+            .await
+            .map_err(|error| error.message)
+    }
+
+    pub(super) async fn mutation_with_failure(
+        &self,
+        operation: Mutation<'_>,
+    ) -> Result<Value, MutationFailure> {
         self.assert_running().await?;
         let marker = match &operation {
             Mutation::Claim {
@@ -36,7 +65,7 @@ impl Engine {
         {
             let mut run = self.run.lock().await;
             if run.pending.is_some() {
-                return Err("存在结果待核对的操作，请先核对记录".to_owned());
+                return Err("存在结果待核对的操作，请先核对记录".into());
             }
             let mut next = run.clone();
             next.pending = Some(json!(marker));
@@ -47,7 +76,7 @@ impl Engine {
         if let Err(error) = self.assert_running().await {
             drop(service);
             self.change(|run| run.pending = None).await?;
-            return Err(error);
+            return Err(error.into());
         }
         let result = match operation {
             Mutation::Claim {
@@ -92,7 +121,10 @@ impl Engine {
                 if error.definitive {
                     self.change(|run| run.pending = None).await?;
                 }
-                Err(error.message)
+                Err(MutationFailure {
+                    message: error.message,
+                    definitive: error.definitive,
+                })
             }
         }
     }

@@ -373,7 +373,7 @@ impl Engine {
                     continue;
                 };
                 completed &= self
-                    .execute_group(group, tasks, kind, &mut click_tasks)
+                    .execute_group(group, tasks, kind, &mut click_tasks, None)
                     .await?;
             }
             pending.remove(index);
@@ -475,8 +475,11 @@ impl Engine {
         pending: Vec<PlannedTask>,
         kind: AccessKind,
         click_tasks: &mut VecDeque<PlannedTask>,
+        stop_after: Option<&Notify>,
     ) -> Result<bool, String> {
-        let result = self.accelerate(group, pending, kind, click_tasks).await;
+        let result = self
+            .accelerate(group, pending, kind, click_tasks, stop_after)
+            .await;
         // 无论开始、领取还是计时失败，都仅清理本工具记录的游戏。
         self.stop_owned().await?;
         match result {
