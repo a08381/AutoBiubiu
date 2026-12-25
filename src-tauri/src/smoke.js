@@ -208,6 +208,7 @@
     report.clientSettings = !!initialSettings && !!detected && !!invalidPort && draftPreserved && !!saved && persisted
       && settingsBounds.right <= innerWidth + 1 && settingsForm.scrollWidth <= settingsForm.clientWidth + 1;
     document.querySelector('[aria-label="收起提示"]')?.click();
+    click('.rail-update [popovertarget]');
     click('[aria-label="暂时关闭更新提示"]');
     await waitFor(() => !banner.isConnected);
     [...document.querySelectorAll('.setting-row button')].find((button) => button.textContent === '检查更新').click();
@@ -255,24 +256,30 @@
         const bounds = document.querySelector(selector)?.getBoundingClientRect();
         return bounds && bounds.width > 0 && bounds.height > 0 && bounds.right <= innerWidth + 1 && bounds.bottom <= innerHeight + 1;
       }) && document.querySelector('.start-button')?.disabled === true;
-    // 双横幅占用高度时，最小窗口通过运行面板内滚动访问停止按钮。
+    const rail = document.querySelector('.nav-rail').getBoundingClientRect();
+    const badge = banner.querySelector('[popovertarget]').getBoundingClientRect();
+    const bannerLayout = badge.width > 0 && badge.height > 0 && badge.left >= rail.left
+      && badge.right <= rail.right && badge.bottom <= rail.bottom && badge.top > innerHeight / 2;
+    const header = document.querySelector('.page-header').getBoundingClientRect();
+    const cards = document.querySelector('.workbench').getBoundingClientRect();
+    const recent = document.querySelector('.live-log').getBoundingClientRect();
+    report.desktopLayout &&= rail.top === 0 && rail.bottom === innerHeight
+      && Math.abs(document.querySelector('#page-title').getBoundingClientRect().left - cards.left) < 1
+      && Math.abs(document.querySelector('.account-area').getBoundingClientRect().right - cards.right) < 1
+      && document.querySelector('.window-controls').getBoundingClientRect().bottom <= header.top
+      && recent.top >= cards.top && recent.height > 0 && recent.bottom <= cards.bottom + 1;
     document.querySelector('.stop-button').scrollIntoView({ block: 'nearest' });
-    const bannerBounds = banner?.getBoundingClientRect();
-    const headerBounds = document.querySelector('.page-header')?.getBoundingClientRect();
-    const commandsBounds = document.querySelector('.command-bar')?.getBoundingClientRect();
-    const stopBounds = document.querySelector('.stop-button')?.getBoundingClientRect();
-    const executionBounds = document.querySelector('.execution-pane')?.getBoundingClientRect();
-    const bannerLayout = bannerBounds && headerBounds && commandsBounds && stopBounds && executionBounds
-      && bannerBounds.width > 0 && bannerBounds.height > 0 && bannerBounds.right <= innerWidth + 1
-      && banner.scrollWidth <= banner.clientWidth + 1
-      && bannerBounds.top >= headerBounds.bottom - 1 && commandsBounds.top >= bannerBounds.bottom - 1
-      && stopBounds.top >= executionBounds.top - 1 && stopBounds.bottom <= executionBounds.bottom + 1;
-    document.querySelector('.execution-pane').scrollTop = 0;
-    // 第一轮保留横幅供真实窗口截图；最小尺寸的第二轮验证关闭交互。
+    const stopBounds = document.querySelector('.stop-button').getBoundingClientRect();
+    const panel = document.querySelector('.run-panel');
+    const panelBounds = panel.getBoundingClientRect();
+    report.desktopLayout &&= stopBounds.top >= panelBounds.top - 1 && stopBounds.bottom <= panelBounds.bottom + 1;
+    panel.scrollTop = 0;
     let dismissed = true;
     if (innerWidth <= 900) {
+      click('.rail-update [popovertarget]');
+      const details = banner.querySelector(':popover-open');
       // 验证真实按钮 IPC 和错误呈现，隔离后台阻止打开系统浏览器。
-      [...banner.querySelectorAll('button')].find((button) => button.textContent.includes('查看更新')).click();
+      [...details.querySelectorAll('button')].find((button) => button.textContent.includes('查看更新')).click();
       const openHandled = await waitFor(() => banner.querySelector('[role="alert"]')?.textContent.includes('冒烟测试模式不打开系统浏览器'));
       click('[aria-label="暂时关闭更新提示"]');
       dismissed = !!openHandled && !!(await waitFor(() => !document.querySelector('[aria-label="应用更新提示"]')));
@@ -280,6 +287,7 @@
     report.updateBanner = !!bannerControls && !!bannerLayout && !!dismissed;
     const shutdownBounds = shutdownBanner?.getBoundingClientRect();
     const shutdownLayout = shutdownBounds && shutdownBounds.width > 0 && shutdownBounds.height > 0
+      && shutdownBounds.top >= header.bottom - 1 && shutdownBounds.bottom <= document.querySelector('.command-bar').getBoundingClientRect().top + 1
       && shutdownBounds.right <= innerWidth + 1 && shutdownBanner.scrollWidth <= shutdownBanner.clientWidth + 1;
     report.shutdownBanner = !!shutdownControls && !!countdown && shutdownPreserved && shutdownNavigation && !!shutdownLayout;
     if (innerWidth <= 900) {

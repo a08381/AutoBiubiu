@@ -39,14 +39,19 @@
   }
 </script>
 
-<header class="titlebar">
-  <div class="titlebar-drag" data-tauri-drag-region>
-    <span class="app-symbol"><Icon name="arrow" size={14} /></span>
-    <span>AutoBiubiu</span><span class="titlebar-caption">活动助手</span>
-  </div>
+<div class="titlebar">
+  <div class="titlebar-drag" data-tauri-drag-region></div>
   <div class="window-controls">
-    <button type="button" aria-label="最小化" title="最小化" disabled={!desktop} onclick={() => control('minimize')}><Icon name="minimize" size={15} /></button>
-    <button type="button" aria-label={maximized ? '还原窗口' : '最大化'} title={maximized ? '还原窗口' : '最大化'} disabled={!desktop} onclick={() => control('maximize')}><Icon name={maximized ? 'restore' : 'maximize'} size={14} /></button>
-    <button type="button" class="window-close" aria-label={closeLabel} title={exitOnClose ? closeLabel : '关闭到托盘 · 任务继续运行'} disabled={!desktop} onclick={() => control('close')}><Icon name="close" size={17} /></button>
+    <button type="button" aria-label="最小化" title="最小化" disabled={!desktop} onclick={() => control('minimize')}>
+      <span><Icon name="minimize" size={16} /></span>
+    </button>
+    <button type="button" aria-label={maximized ? '还原窗口' : '最大化'} title={maximized ? '还原窗口' : '最大化'}
+      disabled={!desktop} onclick={() => control('maximize')}>
+      <span><Icon name={maximized ? 'restore' : 'maximize'} size={16} /></span>
+    </button>
+    <button type="button" class="window-close" aria-label={closeLabel} title={exitOnClose ? closeLabel : '关闭到托盘 · 任务继续运行'}
+      disabled={!desktop} onclick={() => control('close')}>
+      <span><Icon name="close" size={18} /></span>
+    </button>
   </div>
-</header>
+</div>

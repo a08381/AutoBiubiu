@@ -487,64 +487,60 @@
 </svelte:head>
 
 <div class="desktop-shell">
-  <TitleBar exitOnClose={snapshot?.appSettings.closeBehavior === 'exit'} onerror={(error) => report(error)} />
-  <div class="desktop-body">
-    <nav class="nav-rail" aria-label="主导航">
-      <div class="rail-brand" title="AutoBiubiu"><Icon name="arrow" size={25} /></div>
-      <button type="button" class:current={page === 'activities'} aria-current={page === 'activities' ? 'page' : undefined}
-        title="活动" onclick={() => { page = 'activities'; }}><Icon name="activity" size={22} /><span>活动</span></button>
-      <button type="button" class:current={page === 'anniversary'} aria-current={page === 'anniversary' ? 'page' : undefined}
-        title="周年庆" onclick={showAnniversary}><Icon name="game" size={22} /><span>周年庆</span></button>
-      <button type="button" class:current={page === 'rewards'} aria-current={page === 'rewards' ? 'page' : undefined}
-        title="我的奖励" onclick={() => { page = 'rewards'; }}><Icon name="gift" size={22} /><span>奖励</span></button>
-      <button type="button" class:current={page === 'logs'} aria-current={page === 'logs' ? 'page' : undefined}
-        title="执行日志" onclick={() => { page = 'logs'; }}><Icon name="logs" size={22} /><span>日志</span></button>
-      <button type="button" class:current={page === 'trend'} aria-current={page === 'trend' ? 'page' : undefined}
-        title="时长趋势" onclick={() => { page = 'trend'; }}><Icon name="trend" size={22} /><span>趋势</span></button>
-      <div class="rail-spacer"></div>
-      <button type="button" class:current={page === 'settings'} aria-current={page === 'settings' ? 'page' : undefined}
-        title="设置" onclick={() => { page = 'settings'; }}><Icon name="settings" size={22} /><span>设置</span></button>
+  <nav class="nav-rail" aria-label="主导航">
+    <span class="app-symbol" role="img" title="AutoBiubiu 活动助手" aria-label="AutoBiubiu 活动助手">
+      <Icon name="arrow" size={26} />
+    </span>
+    <span class="rail-divider" aria-hidden="true"></span>
+    <button type="button" class:current={page === 'activities'} aria-current={page === 'activities' ? 'page' : undefined}
+      title="活动" onclick={() => { page = 'activities'; }}><Icon name="activity" size={22} /><span>活动</span></button>
+    <button type="button" class:current={page === 'anniversary'} aria-current={page === 'anniversary' ? 'page' : undefined}
+      title="周年庆" onclick={showAnniversary}><Icon name="game" size={22} /><span>周年庆</span></button>
+    <button type="button" class:current={page === 'rewards'} aria-current={page === 'rewards' ? 'page' : undefined}
+      title="我的奖励" onclick={() => { page = 'rewards'; }}><Icon name="gift" size={22} /><span>奖励</span></button>
+    <button type="button" class:current={page === 'logs'} aria-current={page === 'logs' ? 'page' : undefined}
+      title="执行日志" onclick={() => { page = 'logs'; }}><Icon name="logs" size={22} /><span>日志</span></button>
+    <button type="button" class:current={page === 'trend'} aria-current={page === 'trend' ? 'page' : undefined}
+      title="时长趋势" onclick={() => { page = 'trend'; }}><Icon name="trend" size={22} /><span>趋势</span></button>
+    <div class="rail-spacer"></div>
+    <button type="button" class:current={page === 'settings'} aria-current={page === 'settings' ? 'page' : undefined}
+      title="设置" onclick={() => { page = 'settings'; }}><Icon name="settings" size={22} /><span>设置</span></button>
+    {#if latestUpdate && latestUpdate.latestVersion !== dismissedVersion}
+      <UpdateBanner update={latestUpdate} onopen={openLatestRelease}
+        onclose={() => { dismissedVersion = latestUpdate?.latestVersion ?? ''; }} />
+    {:else}
       <span class="rail-version">v{snapshot?.version || packageInfo.version}</span>
-    </nav>
+    {/if}
+  </nav>
 
-    <main class="workspace">
-      <header class="page-header">
-        <div><h1 id="page-title">{pageTitles[page]}</h1><p>{pageDescriptions[page]}</p></div>
-        <div class="account-area">
-          <div class="connection-controls">
-            <span class="connection" role="status"><span class="status-dot" class:active={connected && !stateError}></span>{connectionText}</span>
-            <button type="button" class="secondary" disabled={editingLocked}
-              onclick={() => mutate({ action: 'connect', payload: {} })}><Icon name="link" size={15} />{busyAction === 'connect' ? '正在连接…' : '连接客户端'}</button>
-          </div>
-          <MembershipInfo membership={snapshot?.membership} connected={connected && !stateError}
-            loggedIn={Boolean(snapshot?.connection.loggedIn)} locked={editingLocked} refreshing={busyAction === 'membership'}
-            onrefresh={() => { void mutate({ action: 'membership', payload: {} }); }} />
+  <div class="desktop-body">
+    <TitleBar exitOnClose={snapshot?.appSettings.closeBehavior === 'exit'} onerror={(error) => report(error)} />
+    <header class="page-header">
+      <div class="page-heading">
+        <h1 id="page-title">{pageTitles[page]}</h1>
+        <p>{pageDescriptions[page]}</p>
+      </div>
+      <div class="account-area">
+        <div class="connection-controls">
+          <span class="connection" role="status"><span class="status-dot" class:active={connected && !stateError}></span>{connectionText}</span>
+          <button type="button" class="secondary" disabled={editingLocked}
+            onclick={() => mutate({ action: 'connect', payload: {} })}><Icon name="link" size={15} />{busyAction === 'connect' ? '正在连接…' : '连接客户端'}</button>
         </div>
-      </header>
+      </div>
+    </header>
 
+    <main class="workspace" aria-labelledby="page-title">
       {#if shutdownSeconds > 0}
-        <section class="banner shutdown-banner" role="status" aria-label="自动关机提示">
+        <section class="shutdown-banner" role="status" aria-label="自动关机提示">
           <Icon name="power" size={20} />
           <div class="banner-copy">
-          <strong>将在 {shutdownSeconds} 秒后关机</strong><span>如需启动新任务，请先取消关机。</span>
+            <strong>将在 {shutdownSeconds} 秒后关机</strong><span>如需启动新任务，请先取消关机。</span>
             {#if shutdownError}<p class="error" role="alert">{shutdownError}</p>{/if}
           </div>
           <div class="banner-actions">
             <button type="button" class="secondary" disabled={cancellingShutdown} onclick={cancelShutdown}>{cancellingShutdown ? '正在取消…' : '取消关机'}</button>
           </div>
         </section>
-      {/if}
-
-      {#if run?.status === 'completed' && run.membershipEarned && page !== 'anniversary' && !run.anniversary}
-        <section class="banner completion-banner" role="status" aria-label="活动完成提示">
-          <Icon name="check" size={20} />
-          <div class="banner-copy"><strong>{run.membershipEarned}</strong></div>
-        </section>
-      {/if}
-
-      {#if latestUpdate && latestUpdate.latestVersion !== dismissedVersion}
-        <UpdateBanner update={latestUpdate} onopen={openLatestRelease}
-          onclose={() => { dismissedVersion = latestUpdate?.latestVersion ?? ''; }} />
       {/if}
 
       {#if stateError || mainError || backgroundError || run?.pending}
@@ -642,14 +638,16 @@
                 <input type="checkbox" checked={runBusy ? run?.autoClickTasks : autoClickTasks} disabled={editingLocked}
                   onchange={(event) => { autoClickTasks = event.currentTarget.checked; }} />加速时自动完成点击任务并抽奖
               </label>
-              <button type="button" class="primary full start-button" disabled={editingLocked || shutdownSeconds > 0 || !connected || Boolean(run?.pending) || Boolean(run?.ownedGameId) || !selectedIds.length}
-                onclick={() => mutate({ action: 'start', payload: { ids: [...selectedIds], autoClickTasks } })}><Icon name="play" size={17} />{busyAction === 'start' ? '正在启动…' : '开始所选活动'}</button>
+              <div class="run-actions">
+                <button type="button" class="primary start-button" disabled={editingLocked || shutdownSeconds > 0 || !connected || Boolean(run?.pending) || Boolean(run?.ownedGameId) || !selectedIds.length}
+                  onclick={() => mutate({ action: 'start', payload: { ids: [...selectedIds], autoClickTasks } })}><Icon name="play" size={17} />{busyAction === 'start' ? '正在启动…' : '开始所选活动'}</button>
+                <button type="button" class="danger stop-button" disabled={stopDisabled}
+                  onclick={stopTasks}><Icon name="stop" size={14} />{stopBusy || run?.status === 'stopping' ? '正在停止…' : '停止任务'}</button>
+              </div>
               {#if run?.ownedGameId && !runBusy}
                 <button type="button" class="secondary full" disabled={editingLocked}
                   onclick={() => mutate({ action: 'stop-owned', payload: {} })}>{busyAction === 'stop-owned' ? '正在停止…' : '停止遗留加速'}</button>
               {/if}
-              <button type="button" class="danger full stop-button" disabled={stopDisabled}
-                onclick={stopTasks}><Icon name="stop" size={14} />{stopBusy || run?.status === 'stopping' ? '正在停止…' : '停止任务'}</button>
               {#if !connected}<p class="run-hint">首次连接可能重启客户端并弹出 Windows 确认，请先结束手头的加速。</p>{/if}
             </section>
             <section class="live-log" aria-labelledby="live-log-title"><div class="section-heading"><h2 id="live-log-title">最近日志</h2><button type="button" class="text-button" onclick={() => { page = 'logs'; }}>查看全部<Icon name="chevron" size={12} /></button></div>
@@ -737,15 +735,22 @@
           </div>
           <div class="setting-row"><span class="setting-icon"><Icon name="clock" size={21} /></span><div class="setting-copy"><h3>计时与任务规则</h3><p>同平台、同游戏、同区服合并计时。手机端、邀请和游戏内任务需手动完成。</p></div></div>
           <div class="setting-row"><span class="setting-icon"><Icon name="power" size={21} /></span><div class="setting-copy"><h3>退出应用</h3><p>由桌面后台确认退出、停止加速并保存记录。</p></div><button type="button" class="secondary" disabled={utilityBusy !== null} onclick={() => utility('exit')}>{utilityBusy === 'exit' ? '正在退出…' : '退出应用'}</button></div>
-          <div class="about-app"><span class="app-symbol"><Icon name="arrow" size={20} /></span><strong>AutoBiubiu</strong><span>版本 {snapshot?.version || packageInfo.version} · 本地活动助手</span><p>让等待有个好结果。</p></div>
+          <div class="about-app"><strong>AutoBiubiu</strong><span>版本 {snapshot?.version || packageInfo.version} · 本地活动助手</span><p>让等待有个好结果。</p></div>
         </section>
       {/if}
     </main>
   </div>
   <footer class="statusbar"><span class="statusbar-message" role="status"><span class="status-dot" class:active={runBusy}></span>
     {#if operation}正在{actionLabels[operation] ?? '处理请求'}…{:else}{runTitle}{/if}</span>
+    {#if run?.status === 'completed' && run.membershipEarned && page !== 'anniversary' && !run.anniversary}
+      <span class="completion-summary" role="status" aria-label="活动完成提示" title={run.membershipEarned}>
+        <Icon name="check" size={14} /><span>{run.membershipEarned}</span>
+      </span>
+    {/if}
     {#if page !== 'activities' && page !== 'anniversary' && runBusy}<button type="button" class="status-stop" disabled={stopDisabled} onclick={stopTasks}>停止任务</button>{/if}
-    <span class="statusbar-update">{page === 'anniversary' ? '北京时间' : snapshot?.updatedAt ? `更新于 ${formatTime(snapshot.updatedAt)}` : '尚未更新活动'}<span class="statusbar-zone"> · Asia/Shanghai</span></span>
+    <MembershipInfo membership={snapshot?.membership} connected={connected && !stateError}
+      loggedIn={Boolean(snapshot?.connection.loggedIn)} locked={editingLocked} refreshing={busyAction === 'membership'}
+      updatedAt={snapshot?.updatedAt} onrefresh={() => { void mutate({ action: 'membership', payload: {} }); }} />
   </footer>
 </div>
 
