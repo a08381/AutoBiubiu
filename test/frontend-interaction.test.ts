@@ -17,6 +17,7 @@ vi.mock('@tauri-apps/api/window', () => ({
 }));
 
 import ClientSettingsPanel from '../src/lib/ClientSettingsPanel.svelte';
+import UpdateBanner from '../src/lib/UpdateBanner.svelte';
 import App from '../src/App.svelte';
 
 const snapshot: Snapshot = {
@@ -37,6 +38,27 @@ const snapshot: Snapshot = {
 };
 
 describe('前端真实 DOM 交互', () => {
+  it('缺少原生弹层 API 时仍能切换更新详情和打开下载页', async () => {
+    const target = document.createElement('div');
+    const onopen = vi.fn().mockResolvedValue(undefined);
+    const component = mount(UpdateBanner, { target, props: {
+      update: { currentVersion: '1.0.0', latestVersion: '1.0.1' }, onopen, onclose: vi.fn(),
+    } });
+    const button = target.querySelector<HTMLButtonElement>('.rail-version')!;
+    const panel = target.querySelector<HTMLElement>('#update-details')!;
+    expect(panel.hidden).toBe(true);
+    button.click();
+    await tick();
+    expect(panel.hidden).toBe(false);
+    panel.querySelector<HTMLButtonElement>('.secondary')!.click();
+    await tick();
+    expect(onopen).toHaveBeenCalledOnce();
+    button.click();
+    await tick();
+    expect(panel.hidden).toBe(true);
+    await unmount(component);
+  });
+
   it('提交编辑后的客户端路径和端口，并显示保存结果', async () => {
     const target = document.createElement('div');
     document.body.append(target);
@@ -165,6 +187,45 @@ describe('前端真实 DOM 交互', () => {
     target.remove();
     desktop.invoke.mockReset();
     desktop.isTauri.mockReset();
+  });
+
+  it('轮询时按后台操作锁定设置，新增同时间奖励保留原详情展开状态', async () => {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }),
+    });
+    vi.useFakeTimers();
+    const reward = { time: 1000, prizeName: '奖励', result: { name: 'A' } };
+    const state: Snapshot = { ...snapshot, operation: 'connect', run: { ...snapshot.run, results: [reward] } };
+    desktop.isTauri.mockReturnValue(true);
+    desktop.invoke.mockImplementation(async (command: string) => command === 'get_state' ? structuredClone(state) : null);
+    const target = document.createElement('div');
+    document.body.append(target);
+    const component = mount(App, { target });
+    try {
+      await vi.advanceTimersByTimeAsync(1);
+      target.querySelector<HTMLButtonElement>('button[title="设置"]')!.click();
+      await tick();
+      const controls = target.querySelectorAll<HTMLInputElement | HTMLButtonElement>('input[aria-labelledby="shutdown-label"], .close-options button');
+      expect(controls).toHaveLength(3);
+      expect([...controls].every(control => control.disabled)).toBe(true);
+      state.operation = null;
+      state.run.status = 'running';
+      await vi.advanceTimersByTimeAsync(2000);
+      expect([...controls].every(control => !control.disabled)).toBe(true);
+      target.querySelector<HTMLButtonElement>('button[title="我的奖励"]')!.click();
+      await tick();
+      target.querySelector('details')!.open = true;
+      state.run.results.push({ ...reward, result: { name: 'B' } });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect([...target.querySelectorAll('details')].map(item => item.open)).toEqual([false, true]);
+    } finally {
+      await unmount(component);
+      target.remove();
+      vi.useRealTimers();
+      desktop.invoke.mockReset();
+      desktop.isTauri.mockReset();
+    }
   });
 
   it('mutate 显示操作失败，并在成功重试后清除错误和解除按钮锁', async () => {

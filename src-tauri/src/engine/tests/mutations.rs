@@ -1,6 +1,21 @@
 use super::*;
 
 #[tokio::test]
+async fn draw_limit_warns_about_remaining_tickets() {
+    let root = tempfile::tempdir().unwrap();
+    let mock = Mock::new(3, 51);
+    let engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+    let activity = mock.data.lock().unwrap().activity.clone();
+    engine.draw_tickets("a", activity).await.unwrap();
+    let run = &engine.snapshot().await["run"];
+    assert_eq!(run["results"].as_array().unwrap().len(), 50);
+    let warning = run["logs"].as_array().unwrap().last().unwrap();
+    assert_eq!(warning["level"], "warn");
+    assert!(warning["message"].as_str().unwrap().contains("仍有 1 次"));
+    assert!(run["pending"].is_null());
+}
+
+#[tokio::test]
 async fn delayed_prize_detail_preserves_the_draw_on_success_and_failure() {
     for success in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -260,14 +275,11 @@ async fn interrupted_acceleration_finishes_the_claim_before_cleanup() {
             engine.stop().await.unwrap();
         } else {
             mock.data.lock().unwrap().acceleration["gameId"] = json!(43);
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while !engine.cancelled.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), mock.switched_game.notified())
+                .await
+                .unwrap();
         }
+        assert_eq!(engine.cancelled.load(Ordering::SeqCst), user_stop);
         assert!(!worker.is_finished());
         mock.claim_release.notify_one();
         assert!(!worker.await.unwrap());

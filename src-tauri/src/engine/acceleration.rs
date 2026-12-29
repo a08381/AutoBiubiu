@@ -110,8 +110,9 @@ impl Engine {
         let wall = now_ms();
         let mono = Instant::now();
         if !crate::domain::acceleration_matches(&current, clock.id, clock.platform, clock.area) {
-            return Err("加速中断或游戏、平台、区服已切换，停止累计时间".to_owned());
+            return Err(ACCELERATION_CHANGED.to_owned());
         }
+        let checkpoint = clock.elapsed as u64 / 30;
         clock.elapsed += valid_interval(
             &clock.previous,
             &current,
@@ -123,11 +124,15 @@ impl Engine {
         clock.wall = wall;
         clock.mono = mono;
         clock.previous = current;
-        self.change(|r| {
+        let update = |r: &mut RunState| {
             r.elapsed = clock.elapsed;
             r.accelerated_seconds_total = clock.total_before + clock.elapsed;
-        })
-        .await
+        };
+        if clock.elapsed as u64 / 30 != checkpoint {
+            return self.change(update).await;
+        }
+        update(&mut *self.run.lock().await);
+        Ok(())
     }
     pub(super) async fn collect_during_acceleration(
         &self,
@@ -148,12 +153,16 @@ impl Engine {
                     _ = tokio::time::sleep(self.tick.saturating_sub(clock.mono.elapsed())) => {}
                 }
                 if let Err(error) = self.sample_acceleration(clock).await {
-                    self.cancelled.store(true, Ordering::SeqCst);
+                    SAMPLE_FAILED.with(|failed| failed.set(true));
                     return Err(error);
                 }
             }
         };
-        let (result, monitored) = tokio::join!(collect, monitor);
+        let (result, monitored) = SAMPLE_FAILED
+            .scope(std::cell::Cell::new(false), async {
+                tokio::join!(collect, monitor)
+            })
+            .await;
         if result.is_err() && self.run.lock().await.pending.is_some() {
             return result.map(|_| true);
         }

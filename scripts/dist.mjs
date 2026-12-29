@@ -53,7 +53,7 @@ export async function buildPortable({ root = projectRoot, execute = run, env = p
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
-  await cleanBuildIntermediates({ root, env });
+  await cleanBuildIntermediates({ root, env: buildEnv });
   return archive;
 }
 

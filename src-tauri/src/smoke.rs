@@ -192,6 +192,7 @@ pub struct Smoke {
     dir: Option<PathBuf>,
     phase: AtomicUsize,
     second: AtomicBool,
+    exit_setting_seen: AtomicBool,
     pub directory_opens: AtomicUsize,
     checks: Mutex<Value>,
     shutdown_at: Mutex<Option<i64>>,
@@ -228,6 +229,7 @@ impl Smoke {
             dir,
             phase: AtomicUsize::new(0),
             second: AtomicBool::new(false),
+            exit_setting_seen: AtomicBool::new(false),
             directory_opens: AtomicUsize::new(0),
             checks: Mutex::new(json!({})),
         })
@@ -248,7 +250,8 @@ impl Smoke {
         }
         snapshot["shutdownAt"] = json!(*self.shutdown_at.lock().unwrap());
         // 切换关闭方式期间，让下一次轮询带回一个后台操作，验证状态栏的中文提示。
-        if snapshot["appSettings"]["closeBehavior"] == "exit" {
+        let exit = snapshot["appSettings"]["closeBehavior"] == "exit";
+        if !self.exit_setting_seen.swap(exit, Ordering::SeqCst) && exit {
             snapshot["operation"] = json!("scan");
         }
         let names = [
@@ -519,6 +522,7 @@ mod tests {
             dir,
             phase: AtomicUsize::new(0),
             second: AtomicBool::new(false),
+            exit_setting_seen: AtomicBool::new(false),
             directory_opens: AtomicUsize::new(0),
             checks: Mutex::new(json!({})),
         }

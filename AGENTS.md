@@ -47,4 +47,4 @@ node scripts/smoke-desktop.js src-tauri/target/debug/AutoBiubiu.exe
 ## 版本与打包
 
 - 版本号以 `package.json` 为准。`npm run version:sync` 会同步 `package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 和 `src-tauri/Cargo.lock`。`npm test` 和 `npm run build` 也会触发同步，提交前核对差异。
-- `npm run pack` 构建 release EXE，`npm run dist` 额外生成便携 ZIP。两者成功后都会清理 debug 和 release 下的 `build/`、`deps/` 中间目录。推送到 `main` 会触发[自动发布工作流](.github/workflows/release.yml)的版本检查。
+- `npm run pack` 构建 release EXE，`npm run dist` 额外生成便携 ZIP。两者成功后都会清理 debug 和 release 下的本体中间产物与过期第三方构建缓存，保留最新的第三方依赖中间件以加速后续编译。推送到 `main` 会触发[自动发布工作流](.github/workflows/release.yml)的版本检查。

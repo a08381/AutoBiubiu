@@ -114,6 +114,9 @@ fn check_initial_exit(mut child: std::process::Child) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+pub(crate) static MAIN_WINDOW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
 mod windows {
     use super::*;
     use std::{
@@ -144,10 +147,11 @@ mod windows {
             },
         },
         UI::{
+            Input::KeyboardAndMouse::GetActiveWindow,
             Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
             WindowsAndMessaging::{
-                MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_SETFOREGROUND,
-                MB_YESNO, SW_HIDE,
+                EndDialog, KillTimer, MessageBoxW, SetTimer, IDYES, MB_DEFBUTTON2, MB_ICONERROR,
+                MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, SW_HIDE,
             },
         },
     };
@@ -405,12 +409,15 @@ mod windows {
                             )
                         };
                         if process.is_null() {
-                            return Err(last_error("打开所选客户端进程失败"));
-                        }
-                        let process = Handle(process);
-                        // 再次核对新句柄的路径，避免枚举后 PID 被复用。
-                        if matches_image(process.0, executable)? {
-                            result.push(process);
+                            let error = last_error("打开所选客户端进程失败");
+                            if crate::lease::process_alive(entry.th32ProcessID) {
+                                return Err(error);
+                            }
+                        } else {
+                            let process = Handle(process);
+                            if matches_image(process.0, executable)? {
+                                result.push(process);
+                            }
                         }
                     }
                 }
@@ -454,29 +461,51 @@ mod windows {
     }
 
     fn start_elevated(executable: &Path, port: u16, in_helper: bool) -> Result<(), String> {
-        let processes = running(executable)?;
-        if !processes.is_empty() {
+        if !running(executable)?.is_empty() {
             let message = wide(format!(
                 "需要重启以下客户端以开启本机调试端口 {port}：\n\n{}\n\n当前加速会中断。是否继续？",
                 executable.display()
             ));
             let confirm = move || unsafe {
                 MessageBoxW(
-                    null_mut(),
+                    super::MAIN_WINDOW.get().copied().unwrap_or_default() as _,
                     message.as_ptr(),
                     wide("AutoBiubiu · 确认重启客户端").as_ptr(),
-                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND,
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
                 )
             };
             let answer = if in_helper {
                 helper_dialog(Duration::from_secs(120), confirm).ok_or(CONFIRM_TIMEOUT)?
             } else {
-                confirm()
+                // 在弹窗自身的消息循环里结束对话框，让 Windows 恢复主窗口输入。
+                unsafe extern "system" fn expire(
+                    _: windows_sys::Win32::Foundation::HWND,
+                    _: u32,
+                    _: usize,
+                    _: u32,
+                ) {
+                    unsafe {
+                        EndDialog(GetActiveWindow(), HELPER_TIMED_OUT as isize);
+                    }
+                }
+                let timer = unsafe { SetTimer(null_mut(), 0, 120_000, Some(expire)) };
+                if timer == 0 {
+                    return Err(last_error("设置确认超时失败"));
+                }
+                let start = std::time::Instant::now();
+                let answer = confirm();
+                unsafe {
+                    KillTimer(null_mut(), timer);
+                }
+                if start.elapsed() >= Duration::from_secs(120) {
+                    return Err(CONFIRM_TIMEOUT.into());
+                }
+                answer
             };
             if answer != IDYES {
                 return Err("已取消客户端重启".into());
             }
-            for process in processes {
+            for process in running(executable)? {
                 match unsafe { WaitForSingleObject(process.0, 0) } {
                     WAIT_OBJECT_0 => continue,
                     WAIT_TIMEOUT => terminate_client(process.0, 5000)?,

@@ -47,7 +47,7 @@ describe('周年庆任务', () => {
       tasks: [{ title: '签到', subTitle: '每天 1 次', type: 12, status: 3 }] },
   };
   const run: RunState = { status: 'idle', logs: [], results: [], pending: null, elapsed: 0, group: null };
-  const snapshot = { connection: { connected: true, loggedIn: true }, anniversary: progress, run, shutdownAt: null };
+  const snapshot = { connection: { connected: true, loggedIn: true }, anniversary: progress, run, shutdownAt: null, plan: { groups: [], skipped: [], totalSeconds: 0 } };
   const props = { snapshot, now, locked: false, busyAction: null, runBusy: false, stopDisabled: true,
     onaction: async () => true, onstop: () => {} };
 
@@ -94,6 +94,15 @@ describe('周年庆任务', () => {
     expect(empty).toContain('暂无抽奖次数');
     expect(empty).toMatch(/type="checkbox"[^>]*disabled/);
     expect(empty).toMatch(/class="primary"[^>]*disabled/);
+
+    const mapped = (platformId: number) => render(Anniversary, { props: { ...props, snapshot: {
+      ...snapshot, anniversary: activity, plan: { ...snapshot.plan, groups: [
+        { id: 'pc', gameName: '测试游戏', gameId: 42, platformId, tasks: [], seconds: 300 },
+      ] },
+    } } }).body;
+    expect(mapped(6)).toMatch(/class="primary"(?![^>]*disabled)[^>]*>/);
+    expect(mapped(6)).not.toMatch(/type="checkbox"[^>]*disabled/);
+    expect(mapped(7)).toMatch(/class="primary"[^>]*disabled/);
 
     const available = { ...activity, winter: { ...activity.winter, tasks: [{ ...daily, status: 2 }] } };
     expect(view(available)).toMatch(/class="primary"(?![^>]*disabled)[^>]*>/);
@@ -153,6 +162,7 @@ describe('客户端设置面板', () => {
 });
 
 const membershipProps = {
+  now: Date.now(),
   connected: true, loggedIn: true, locked: false, refreshing: false, onrefresh: () => {},
   membership: { expiresAt: Date.UTC(2099, 10, 12, 15, 59, 59), kind: 'full' as const, checkedAt: 1794268800000 },
 };

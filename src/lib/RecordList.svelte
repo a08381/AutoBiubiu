@@ -26,7 +26,8 @@
     {#if !rewards.length}
       <div class="empty-state"><span class="empty-icon"><Icon name="gift" size={30} /></span><h3>奖励在路上</h3><p>获得奖励后，这里会显示奖品和领取时间。</p></div>
     {/if}
-    {#each rewards as item}
+    <!-- 快照只在原列表末尾追加，倒序后的原始位置可区分同毫秒的重复奖励。 -->
+    {#each rewards as item, index (rewards.length - 1 - index)}
       {@const detail = item.detail ?? item.result}
       <article class="reward"><span class="reward-icon"><Icon name="gift" size={20} /></span><div>
         <h3>{item.prizeName || '抽奖结果已记录'}</h3>

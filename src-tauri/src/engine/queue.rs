@@ -185,7 +185,7 @@ impl Engine {
             r.status = status;
             r.group = None;
             if let Some(s) = start {
-                let results = &r.results[s.result_count..];
+                let results = r.results.get(s.result_count..).unwrap_or_default();
                 let valid_before = s.expires_at.filter(|before| *before > s.time);
                 let (seconds, summary) = if let (Some(before), Some(after)) = (valid_before, end) {
                     let seconds = membership_earned_seconds(before, after);
@@ -485,7 +485,10 @@ impl Engine {
         match result {
             Ok(completed) => Ok(completed),
             Err(error) => {
-                if self.run.lock().await.pending.is_some() || self.assert_running().await.is_err() {
+                if error == ACCELERATION_CHANGED
+                    || self.run.lock().await.pending.is_some()
+                    || self.assert_running().await.is_err()
+                {
                     return Err(error);
                 }
                 self.log(

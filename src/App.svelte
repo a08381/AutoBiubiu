@@ -1,6 +1,6 @@
 <script lang="ts">
   import packageInfo from '../package.json';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import ActivityCard from './lib/ActivityCard.svelte';
   import Anniversary from './lib/Anniversary.svelte';
   import Icon from './lib/Icon.svelte';
@@ -58,8 +58,9 @@
   let activityQuery = $state('');
   let onlySelected = $state(false);
   let focusedId = $state<string | null>(null);
-  let theme = $state<'light' | 'dark' | 'system'>('light');
-  let systemDark = $state(false);
+  let { initialTheme = 'light' }: { initialTheme?: 'light' | 'dark' | 'system' } = $props();
+  let theme = $state<'light' | 'dark' | 'system'>(untrack(() => initialTheme));
+  let systemDark = $state(window.matchMedia('(prefers-color-scheme: dark)').matches);
   const dark = $derived(theme === 'dark' || (theme === 'system' && systemDark));
   const pageTitles = { activities: '活动', anniversary: '周年庆', rewards: '我的奖励', logs: '执行日志', trend: '时长趋势', settings: '设置' };
   const pageDescriptions = {
@@ -95,6 +96,7 @@
 
   const activities = $derived(snapshot?.activities ?? []);
   const run = $derived(snapshot?.run);
+  const settingsLocked = $derived(!snapshot || Boolean(stateError || snapshot.operation) || busyAction !== null || utilityBusy === 'exit');
   const operation = $derived(snapshot?.operation ?? busyAction);
   const shutdownSeconds = $derived(Math.max(0, Math.ceil(((snapshot?.shutdownAt ?? now) - now) / 1000)));
   const selected = $derived(new Set(selectedIds));
@@ -175,7 +177,15 @@
           || !knownIds.has(activity.id)).map((activity) => activity.id);
         knownIds = new Set(next.activities.map((activity) => activity.id));
         if (next.shutdownAt !== snapshot?.shutdownAt) shutdownError = '';
-        snapshot = next;
+        const previous = snapshot?.run.durationHistory;
+        const history = next.run.durationHistory;
+        if (previous && history && previous.length === history.length && history.every((entry, i) =>
+          entry.time === previous[i]!.time && entry.membershipSeconds === previous[i]!.membershipSeconds
+          && entry.accelerationSeconds === previous[i]!.accelerationSeconds)) {
+          snapshot = { ...next, run: { ...next.run, durationHistory: previous } };
+        } else {
+          snapshot = next;
+        }
         stateError = '';
         return true;
       } catch (error: unknown) {
@@ -228,10 +238,6 @@
 
   onMount(() => {
     mounted = true;
-    try {
-      const saved = window.localStorage.getItem('autobiubiu-theme');
-      if (saved === 'light' || saved === 'dark' || saved === 'system') theme = saved;
-    } catch { /* 保持默认浅色主题。 */ }
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     systemDark = media.matches;
     const onThemeChange = (event: MediaQueryListEvent) => { systemDark = event.matches; };
@@ -279,7 +285,7 @@
   }
 
   async function saveAppSettings(settings: AppSettings): Promise<void> {
-    if (!mounted || !snapshot || stateError || busyAction || utilityBusy === 'exit') return;
+    if (!mounted || settingsLocked) return;
     busyAction = 'app-settings';
     mainError = '';
     try {
@@ -515,8 +521,8 @@
 
   <div class="desktop-body">
     <TitleBar exitOnClose={snapshot?.appSettings.closeBehavior === 'exit'} onerror={(error) => report(error)} />
-    <header class="page-header">
-      <div class="page-heading">
+    <header class="page-header" data-tauri-drag-region>
+      <div class="page-heading" data-tauri-drag-region>
         <h1 id="page-title">{pageTitles[page]}</h1>
         <p>{pageDescriptions[page]}</p>
       </div>
@@ -707,7 +713,7 @@
           <div class="setting-row"><span class="setting-icon"><Icon name="power" size={21} /></span><div class="setting-copy"><h3 id="shutdown-label">任务完成后自动关机</h3><p>本轮正常完成、停止加速并保存记录后，调用 shutdown.exe /s /t 30，30 秒后关机；手动停止、出错或任务未执行时不触发。</p></div>
             <label class="switch-control" aria-label="任务完成后自动关机">
               <input type="checkbox" aria-labelledby="shutdown-label" checked={snapshot?.appSettings.shutdownAfterCompletion ?? false}
-                disabled={!snapshot || Boolean(stateError) || busyAction !== null || utilityBusy === 'exit'}
+                disabled={settingsLocked}
                 onchange={(event) => {
                   if (!snapshot) return;
                   const shutdownAfterCompletion = event.currentTarget.checked;
@@ -721,13 +727,13 @@
             <div class="close-options" aria-label="关闭窗口时">
               <button type="button" class:active={(snapshot?.appSettings.closeBehavior ?? 'background') === 'background'}
                 aria-pressed={(snapshot?.appSettings.closeBehavior ?? 'background') === 'background'}
-                disabled={!snapshot || Boolean(stateError) || busyAction !== null || utilityBusy === 'exit'}
+                disabled={settingsLocked}
                 onclick={() => { if (snapshot) void saveAppSettings({ ...snapshot.appSettings, closeBehavior: 'background' }); }}>
                 <Icon name="monitor" size={15} />进入后台
               </button>
               <button type="button" class:active={(snapshot?.appSettings.closeBehavior ?? 'background') === 'exit'}
                 aria-pressed={(snapshot?.appSettings.closeBehavior ?? 'background') === 'exit'}
-                disabled={!snapshot || Boolean(stateError) || busyAction !== null || utilityBusy === 'exit'}
+                disabled={settingsLocked}
                 onclick={() => { if (snapshot) void saveAppSettings({ ...snapshot.appSettings, closeBehavior: 'exit' }); }}>
                 <Icon name="power" size={15} />直接退出
               </button>
@@ -748,7 +754,7 @@
       </span>
     {/if}
     {#if page !== 'activities' && page !== 'anniversary' && runBusy}<button type="button" class="status-stop" disabled={stopDisabled} onclick={stopTasks}>停止任务</button>{/if}
-    <MembershipInfo membership={snapshot?.membership} connected={connected && !stateError}
+    <MembershipInfo {now} membership={snapshot?.membership} connected={connected && !stateError}
       loggedIn={Boolean(snapshot?.connection.loggedIn)} locked={editingLocked} refreshing={busyAction === 'membership'}
       updatedAt={snapshot?.updatedAt} onrefresh={() => { void mutate({ action: 'membership', payload: {} }); }} />
   </footer>

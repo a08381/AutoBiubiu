@@ -1,10 +1,10 @@
 <script lang="ts">
   import { duration, formatTime } from './format';
   import Icon from './Icon.svelte';
-  import type { DispatchRequest, MutationRequest, Snapshot } from './types';
+  import { PC_PLATFORM_ID, type DispatchRequest, type MutationRequest, type Snapshot } from './types';
 
   interface Props {
-    snapshot: Pick<Snapshot, 'connection' | 'anniversary' | 'run' | 'shutdownAt'> | null;
+    snapshot: Pick<Snapshot, 'connection' | 'anniversary' | 'run' | 'shutdownAt' | 'plan'> | null;
     now: number;
     locked: boolean;
     busyAction: DispatchRequest['action'] | null;
@@ -32,10 +32,11 @@
   const champion = $derived(todo.has('championLine') ? progress?.championGames.find(game => game.gameId === championGameId) : undefined);
   const accelerated = $derived(progress?.tasks.some(task => task.taskCode === 'winterFreeGame' && task.status === 'DONE'));
   const canAccelerate = $derived(todo.has('winterFreeGame') && Boolean(progress?.winterGame));
+  const mappedPc = $derived(snapshot?.plan.groups.some(group => group.platformId === PC_PLATFORM_ID));
   const winterClaim = $derived(progress?.winter.tasks.some(task => {
     if (task.taskId == null || task.taskId === '') return false;
     if (task.type === 12) return task.status === 1 || task.status === 2;
-    return task.type === 14 && (task.status === 2 || (task.status === 1 && (accelerated || canAccelerate)));
+    return task.type === 14 && (task.status === 2 || (task.status === 1 && (accelerated || canAccelerate || mappedPc)));
   }));
   const canDraw = $derived(open && Boolean(progress?.winter.lotteryTicket || winterClaim));
   const shuttingDown = $derived((snapshot?.shutdownAt ?? 0) > now);

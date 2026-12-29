@@ -97,10 +97,10 @@ impl Engine {
             .any(|task| task.kind == 14 && task.status == 3))
     }
 
-    async fn monitor_daily_acceleration_claim(
+    pub(super) async fn monitor_daily_acceleration_claim(
         &self,
         progress: &mut AnniversaryProgress,
-        done: &tokio::sync::Notify,
+        mut done: tokio::sync::oneshot::Receiver<bool>,
         stop_acceleration: &tokio::sync::Notify,
         stop_when_claimed: bool,
     ) -> Result<(), String> {
@@ -109,7 +109,7 @@ impl Engine {
             self.assert_running().await?;
             if self.service.lock().await.status().await?["active"] != true {
                 tokio::select! {
-                    _ = done.notified() => return Ok(()),
+                    _ = &mut done => return Ok(()),
                     _ = tokio::time::sleep(self.tick) => continue,
                 }
             }
@@ -123,9 +123,10 @@ impl Engine {
                 return Ok(());
             }
             tokio::select! {
-                _ = done.notified() => {
-                    self.attempt_daily_acceleration_claim(progress, &mut rejection_logged)
-                        .await?;
+                finished = &mut done => {
+                    if finished == Ok(true) {
+                        self.attempt_daily_acceleration_claim(progress, &mut rejection_logged).await?;
+                    }
                     return Ok(());
                 },
                 _ = tokio::time::sleep(self.tick) => {}
@@ -456,7 +457,7 @@ impl Engine {
         })
         .await?;
         let finished = if daily_acceleration_pending {
-            let done = tokio::sync::Notify::new();
+            let (finished_tx, done) = tokio::sync::oneshot::channel();
             let stop_acceleration = tokio::sync::Notify::new();
             let acceleration = async {
                 let result = self
@@ -468,22 +469,20 @@ impl Engine {
                         Some(&stop_acceleration),
                     )
                     .await;
-                done.notify_one();
+                let _ = finished_tx.send(matches!(result, Ok(true)));
                 result
             };
             let monitor = async {
                 let result = self
                     .monitor_daily_acceleration_claim(
                         progress,
-                        &done,
+                        done,
                         &stop_acceleration,
-                        !winter_task_pending,
+                        daily_only,
                     )
                     .await;
                 if result.is_err() {
-                    self.cancelled
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    self.wake.notify_one();
+                    stop_acceleration.notify_one();
                 }
                 result
             };

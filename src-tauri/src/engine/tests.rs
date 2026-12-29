@@ -34,6 +34,7 @@ struct Mock {
     panic_on_claim: AtomicBool,
     claim_entered: Notify,
     claim_release: Notify,
+    switched_game: Notify,
     hold_action: AtomicBool,
     action_entered: Notify,
     action_release: Notify,
@@ -75,6 +76,7 @@ impl Mock {
             panic_on_claim: AtomicBool::new(false),
             claim_entered: Notify::new(),
             claim_release: Notify::new(),
+            switched_game: Notify::new(),
             hold_action: AtomicBool::new(false),
             action_entered: Notify::new(),
             action_release: Notify::new(),
@@ -93,6 +95,9 @@ impl AccelerationMonitor for Mock {
         let data = self.data.lock().unwrap();
         let mut status = data.acceleration.clone();
         status["active"] = json!(data.active);
+        if status["gameId"] == 43 {
+            self.switched_game.notify_one();
+        }
         Ok(status)
     }
 }
@@ -285,7 +290,7 @@ impl Service for MockService {
             return Err(error);
         }
         if !data.unchanged_tickets {
-            data.activity["tickets"] = json!(0);
+            data.activity["tickets"] = json!(data.activity["tickets"].as_u64().unwrap() - 1);
             if let Some(end) = data.renew_on_draw.take() {
                 data.membership["expiresAt"] = json!(end);
             }

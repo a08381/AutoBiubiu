@@ -1,25 +1,19 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import Icon from './Icon.svelte';
   import { formatMembershipTime, formatTime, isoTime } from './format';
   import type { Membership, Timestamp } from './types';
 
-  let { membership, connected, loggedIn, locked, refreshing, updatedAt, onrefresh }: {
-    membership?: Membership; connected: boolean; loggedIn: boolean;
+  let { now, membership, connected, loggedIn, locked, refreshing, updatedAt, onrefresh }: {
+    now: number; membership?: Membership; connected: boolean; loggedIn: boolean;
     locked: boolean; refreshing: boolean; updatedAt?: Timestamp | null; onrefresh: () => void;
   } = $props();
-  let now = $state(Date.now());
+
   const expiresAt = $derived(membership?.expiresAt);
   const expired = $derived(expiresAt != null && expiresAt <= now);
   const label = $derived(membership?.kind === 'trial' ? '试用会员到期' : '会员到期');
   const source = $derived(`${updatedAt != null ? `活动更新于 ${formatTime(updatedAt)}。` : '活动尚未更新。'} ${membership?.checkedAt
     ? `会员数据读取于 ${formatTime(membership.checkedAt)}。切换账号或获得会员奖励后可刷新。`
     : '连接客户端后读取会员到期时间，不根据奖励天数推算。'}`);
-
-  onMount(() => {
-    const timer = window.setInterval(() => { now = Date.now(); }, 1000);
-    return () => window.clearInterval(timer);
-  });
 </script>
 
 <div class="membership-info" title={source}>
@@ -30,6 +24,7 @@
     <span class="membership-placeholder">请先登录 biubiu</span>
   {:else if expiresAt != null}
     <time class="membership-expiry" datetime={isoTime(expiresAt)}>{formatMembershipTime(expiresAt)}</time>
+    <span>北京时间</span>
     {#if expired}<span class="tag warn">已到期</span>{/if}
   {:else}
     <span class="membership-placeholder">客户端未提供到期时间</span>

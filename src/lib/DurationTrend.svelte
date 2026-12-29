@@ -4,7 +4,8 @@
 
   let { history = [], now }: { history?: DurationHistoryRecord[]; now: number } = $props();
   let range = $state<TrendRange>('day');
-  const buckets = $derived(buildDurationTrend(history, range, now));
+  const shanghaiDay = $derived(Math.floor((now + 8 * 3600000) / 86400000));
+  const buckets = $derived(buildDurationTrend(history, range, shanghaiDay * 86400000));
   const membershipTotal = $derived(buckets.reduce((total, bucket) => total + bucket.membershipSeconds, 0));
   const accelerationTotal = $derived(buckets.reduce((total, bucket) => total + bucket.accelerationSeconds, 0));
   const accelerationComplete = $derived(buckets.every((bucket) => bucket.accelerationComplete));
@@ -43,31 +44,31 @@
         <header><div><h2>{chart.title}</h2><p>{chart.description}</p></div><strong>{chart.key === 'membershipSeconds' ? formatTrendDuration(membershipTotal) : accelerationLabel}</strong></header>
         <div class="trend-plot">
           <div class="trend-scale"><span>{formatTrendDuration(chart.max)}</span><span>0</span></div>
-          <svg viewBox="0 0 640 180" preserveAspectRatio="none" role="img"
+          <svg width="100%" height="150" role="img"
             aria-label="{chart.title}趋势，{range === 'day' ? '最近 14 天' : '最近 12 周'}">
-            <line x1="34" y1="20" x2="630" y2="20" class="trend-gridline" />
-            <line x1="34" y1="82" x2="630" y2="82" class="trend-gridline" />
-            <line x1="34" y1="144" x2="630" y2="144" class="trend-baseline" />
+            <line x1="0" y1="20" x2="100%" y2="20" class="trend-gridline" />
+            <line x1="0" y1="82" x2="100%" y2="82" class="trend-gridline" />
+            <line x1="0" y1="144" x2="100%" y2="144" class="trend-baseline" />
             {#each buckets as bucket, index}
               {@const value = bucket[chart.key]}
               {@const complete = chart.key !== 'accelerationSeconds' || bucket.accelerationComplete}
-              {@const width = Math.min(26, 520 / buckets.length)}
-              {@const x = 52 + index * (560 / buckets.length)}
+              {@const step = 100 / buckets.length}
+              {@const x = (index + 0.2) * step}
               {@const barHeight = value ? Math.max(2, value / chart.max * 118) : 0}
               {@const label = bucket.key + ' · ' + recordedDuration(value, complete) + (complete ? '' : '（记录不完整）')}
-              <rect class="trend-bar {chart.color}" x={x} y={144 - barHeight} width={width} height={barHeight} rx="3">
+              <rect class="trend-bar {chart.color}" x="{x}%" y={144 - barHeight} width="{0.6 * step}%" height={barHeight} rx="3">
                 <title>{label}</title>
               </rect>
               {#if !complete}
-                <line x1={x} x2={x + width} y1="153" y2="153" stroke="var(--warning)" stroke-width="3"><title>{label}</title></line>
+                <line x1="{x}%" x2="{x + 0.6 * step}%" y1="148" y2="148" stroke="var(--warning)" stroke-width="3"><title>{label}</title></line>
               {/if}
             {/each}
           </svg>
-        </div>
-        <div class="trend-labels" class:trend-labels-weekly={range === 'week'}>
-          {#each buckets as bucket, index}
-            <span class:trend-label-hidden={range === 'day' && index % 2 !== 0}>{bucket.label}</span>
-          {/each}
+          <div class="trend-labels" class:trend-labels-weekly={range === 'week'}>
+            {#each buckets as bucket, index}
+              <span class:trend-label-hidden={range === 'day' && index % 2 !== 0}>{bucket.label}</span>
+            {/each}
+          </div>
         </div>
       </article>
     {/each}

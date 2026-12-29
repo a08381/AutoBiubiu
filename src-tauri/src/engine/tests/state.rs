@@ -177,6 +177,70 @@ async fn backfills_only_granted_rewards_for_unrecorded_rounds_once() {
 }
 
 #[tokio::test]
+async fn archive_keeps_order_and_counts_only_this_runs_prizes() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Storage::new(root.path().to_owned()).unwrap();
+    let mock = Mock::new(3, 0);
+    mock.data.lock().unwrap().membership = json!({});
+    let results: Vec<_> = (0..512).map(|id| json!({"legacy":id})).collect();
+    let durations = vec![json!({"time":1,"membershipSeconds":2}); 512];
+    storage
+        .write(
+            "run.json",
+            &json!({"results":results,"durationHistory":durations,"rewardHistoryReconciled":true}),
+        )
+        .await
+        .unwrap();
+    let engine = fixture(&mock, storage.clone()).await;
+    let start = engine.begin_run(None, "归档测试").await.unwrap();
+    engine.log("普通运行日志", "info").await.unwrap();
+    assert!(storage.read("run.json", Value::Null).await.unwrap()["logs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    engine
+        .change(|r| {
+            r.results.push(
+                serde_json::from_value(json!({"activityId":"anniversary","prizeName":"会员1小时"}))
+                    .unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+    engine
+        .finish_run(Some(start), Ok((true, "完成".into())))
+        .await
+        .unwrap();
+    let saved = storage.read("run.json", Value::Null).await.unwrap();
+    assert_eq!(saved["results"].as_array().unwrap().len(), 256);
+    assert_eq!(saved["durationHistory"].as_array().unwrap().len(), 256);
+    let mut archive = storage.read("run-history.json", Value::Null).await.unwrap();
+    archive["results"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"legacy":999}));
+    storage.write("run-history.json", &archive).await.unwrap();
+    let restored = fixture(&mock, storage).await;
+    let run = &restored.snapshot().await["run"];
+    assert_eq!(run["results"].as_array().unwrap()[..512], results);
+    assert_eq!(run["durationHistory"][512]["membershipSeconds"], 3600);
+    assert_eq!(run["results"], engine.snapshot().await["run"]["results"]);
+    let stale = RunStart {
+        time: now_ms(),
+        expires_at: None,
+        result_count: usize::MAX,
+    };
+    restored
+        .finish_run(Some(stale), Ok((true, "完成".into())))
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.snapshot().await["run"]["durationHistory"][513]["membershipSeconds"],
+        0
+    );
+}
+
+#[tokio::test]
 async fn persists_empty_legacy_history_reconciliation() {
     let root = tempfile::tempdir().unwrap();
     let storage = Storage::new(root.path().to_owned()).unwrap();

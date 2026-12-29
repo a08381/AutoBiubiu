@@ -188,7 +188,8 @@ impl Engine {
     }
     pub(super) async fn draw_tickets(&self, id: &str, mut activity: Value) -> Result<(), String> {
         self.assert_running().await?;
-        let budget = tickets(&activity)?.min(50);
+        const DRAW_LIMIT: u64 = 50;
+        let budget = tickets(&activity)?.min(DRAW_LIMIT);
         for _ in 0..budget {
             self.assert_running().await?;
             check_activity(&activity)?;
@@ -224,9 +225,18 @@ impl Engine {
                         })
                         .await?
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        let reason = if error.contains("超时") {
+                            "奖品详情请求超时"
+                        } else if error.contains("编号无效") {
+                            "奖品记录编号无效"
+                        } else if error.contains("登录") {
+                            "登录状态需要确认"
+                        } else {
+                            "奖品详情暂不可用"
+                        };
                         self.log(
-                            "抽奖成功，奖品详情暂未返回，可到活动页“我的奖励”查看",
+                            format!("抽奖成功，{reason}，可到活动页“我的奖励”查看"),
                             "warn",
                         )
                         .await?
@@ -252,9 +262,7 @@ impl Engine {
                     .await
                     .results
                     .last()
-                    .unwrap()
-                    .inventory_detail_id
-                    .value()
+                    .and_then(|record| record.inventory_detail_id.value())
                     .cloned();
                 self.change(|r| {
                     r.pending = Some(json!(PendingOperation {
@@ -270,6 +278,16 @@ impl Engine {
             }
             self.change(|r| r.pending = None).await?;
             activity = refreshed?;
+        }
+        let remaining = tickets(&activity)?;
+        if budget == DRAW_LIMIT && remaining > 0 {
+            self.log(
+                format!(
+                    "本次已达 {DRAW_LIMIT} 次抽奖上限，仍有 {remaining} 次可用，请在活动页核对"
+                ),
+                "warn",
+            )
+            .await?;
         }
         Ok(())
     }

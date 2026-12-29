@@ -1,7 +1,16 @@
 use super::PendingOperation;
 use crate::domain::{OperationId, Plan, RecordField, TaskGroup};
+use crate::storage::Storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Number, Value};
+use std::sync::Arc;
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Archive {
+    results: Vec<PrizeRecord>,
+    duration_history: Vec<DurationHistoryRecord>,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
@@ -77,6 +86,10 @@ pub(crate) enum RunStatus {
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct RunState {
     pub status: RunStatus,
+    #[serde(skip)]
+    archive: Arc<Archive>,
+    archived_results: usize,
+    archived_durations: usize,
     pub(super) logs: Vec<RunLog>,
     pub(super) results: Vec<PrizeRecord>,
     pub(super) duration_history: Vec<DurationHistoryRecord>,
@@ -98,6 +111,70 @@ pub(crate) struct RunState {
     pub reward_history_reconciled: bool,
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+impl RunState {
+    pub(super) async fn load_archive(&mut self, storage: &Storage) -> Result<(), String> {
+        if self.archived_results == 0 && self.archived_durations == 0 {
+            return Ok(());
+        }
+        let mut archive: Archive =
+            serde_json::from_value(storage.read("run-history.json", Value::Null).await?)
+                .map_err(|error| format!("读取历史归档失败：{error}"))?;
+        if archive.results.len() < self.archived_results
+            || archive.duration_history.len() < self.archived_durations
+        {
+            return Err("历史归档不完整，请检查 run-history.json".into());
+        }
+        // 归档先写，run.json 后提交。断电后只取已提交的前缀，避免重复计入。
+        archive.results.truncate(self.archived_results);
+        archive.duration_history.truncate(self.archived_durations);
+        self.archive = Arc::new(archive);
+        Ok(())
+    }
+
+    pub(super) async fn archive_history(&mut self, storage: &Storage) -> Result<bool, String> {
+        const LIMIT: usize = 512;
+        if self.results.len() <= LIMIT && self.duration_history.len() <= LIMIT {
+            return Ok(false);
+        }
+        let archive = Arc::make_mut(&mut self.archive);
+        if self.results.len() > LIMIT {
+            archive
+                .results
+                .extend(self.results.drain(..self.results.len() - LIMIT / 2));
+        }
+        if self.duration_history.len() > LIMIT {
+            archive.duration_history.extend(
+                self.duration_history
+                    .drain(..self.duration_history.len() - LIMIT / 2),
+            );
+        }
+        storage.write("run-history.json", &json!(archive)).await?;
+        self.archived_results = archive.results.len();
+        self.archived_durations = archive.duration_history.len();
+        Ok(true)
+    }
+
+    pub(super) fn snapshot(&self) -> Value {
+        let mut value = json!(self);
+        if self.archived_results > 0 {
+            value["results"]
+                .as_array_mut()
+                .unwrap()
+                .splice(..0, self.archive.results.iter().map(|record| json!(record)));
+        }
+        if self.archived_durations > 0 {
+            value["durationHistory"].as_array_mut().unwrap().splice(
+                ..0,
+                self.archive
+                    .duration_history
+                    .iter()
+                    .map(|record| json!(record)),
+            );
+        }
+        value
+    }
 }
 
 pub(super) fn restore_run(mut saved: Value) -> Result<RunState, String> {

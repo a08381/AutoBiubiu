@@ -42,6 +42,12 @@ use contract::{contract_valid, ipc_contract};
 pub(crate) use state::RunStatus;
 use state::{restore_run, DurationHistoryRecord, PrizeRecord, RecordTime, RunLog, RunState};
 
+const ACCELERATION_CHANGED: &str = "加速中断或游戏、平台、区服已切换，停止累计时间";
+
+tokio::task_local! {
+    static SAMPLE_FAILED: std::cell::Cell<bool>;
+}
+
 const STOPPED: &str = "用户停止运行";
 
 struct RunStart {
@@ -327,7 +333,9 @@ impl Engine {
         let saved = storage.read("run.json", json!({})).await?;
         let mut run = restore_run(saved)?;
         service.set_owned_game(run.owned_game_id);
-        if !run.reward_history_reconciled {
+        run.load_archive(&storage).await?;
+        let reconcile = !run.reward_history_reconciled;
+        if reconcile {
             let events = storage.read_events().await?;
             let history =
                 import_legacy_membership_history(&events, &run.results, &run.duration_history);
@@ -338,6 +346,8 @@ impl Engine {
                 records.extend(history);
                 records.sort_by_key(|record| record.time);
             }
+        }
+        if run.archive_history(&storage).await? || reconcile {
             storage.write("run.json", &json!(run)).await?;
         }
         let app_settings = serde_json::from_value(
@@ -381,7 +391,7 @@ impl Engine {
         value["appSettings"] = json!(*self.app_settings.lock().unwrap());
         value["shutdownAt"] = json!(self.pending_shutdown());
         value["operation"] = json!(*self.operation.lock().unwrap());
-        value["run"] = json!(*self.run.lock().await);
+        value["run"] = self.run.lock().await.snapshot();
         value["dataDir"] = json!(self.storage.dir().to_string_lossy());
         value["version"] = json!(env!("CARGO_PKG_VERSION"));
         value
@@ -408,7 +418,14 @@ impl Engine {
         update(&mut next);
         self.commit_run(&mut run, next).await
     }
-    async fn commit_run(&self, run: &mut RunState, next: RunState) -> Result<(), String> {
+    async fn commit_run(&self, run: &mut RunState, mut next: RunState) -> Result<(), String> {
+        if matches!(
+            next.status,
+            RunStatus::Completed | RunStatus::Stopped | RunStatus::Error
+        ) && next.pending.is_none()
+        {
+            next.archive_history(&self.storage).await?;
+        }
         // 写入失败时保留原内存状态，尤其不能提前忘记 pending 或加速归属。
         self.storage.write("run.json", &json!(next)).await?;
         *run = next;
@@ -422,19 +439,29 @@ impl Engine {
             extra: Default::default(),
         };
         let mut run = self.run.lock().await;
-        let mut next = run.clone();
-        let logs = &mut next.logs;
-        logs.push(event.clone());
+        self.storage.log(&json!(event)).await?;
+        let buffered = run.status == RunStatus::Running && level == "info";
+        let mut next = (!buffered).then(|| run.clone());
+        let logs = &mut next.as_mut().unwrap_or(&mut run).logs;
+        logs.push(event);
         if logs.len() > 200 {
             logs.drain(..logs.len() - 200);
         }
-        self.storage.log(&json!(event)).await?;
-        self.commit_run(&mut run, next).await
+        if let Some(next) = next {
+            self.commit_run(&mut run, next).await?;
+        }
+        Ok(())
     }
     async fn assert_running(&self) -> Result<(), String> {
         let run = self.run.lock().await;
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(STOPPED.to_owned());
+        }
+        if SAMPLE_FAILED
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(false)
+        {
+            return Err("加速采样已中断".to_owned());
         }
         if run.day != day_key(now_ms()) {
             return Err("已跨过活动每日重置时间，请刷新活动后重新开始".to_owned());

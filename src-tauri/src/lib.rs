@@ -383,6 +383,12 @@ fn running_data_directory() -> Result<PathBuf, String> {
 }
 
 fn initialize(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    if let Some(window) = app.get_webview_window("main") {
+        client_platform::MAIN_WINDOW
+            .set(window.hwnd()?.0 as usize)
+            .unwrap();
+    }
     let smoke = smoke::Smoke::from_args()?;
     let data_dir = if let Some(root) = smoke.dir() {
         root.join("profile/data")
@@ -504,6 +510,9 @@ pub fn run() {
         })
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                if webview.label() == "main" {
+                    let _ = webview.window().show();
+                }
                 smoke::on_loaded(webview);
             }
         })

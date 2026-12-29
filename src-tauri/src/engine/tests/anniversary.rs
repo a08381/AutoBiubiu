@@ -223,6 +223,29 @@ async fn daily_acceleration_claim_is_attempted_while_running_and_stops_when_acce
 }
 
 #[tokio::test]
+async fn failed_acceleration_does_not_retry_a_rejected_daily_claim() {
+    let root = tempfile::tempdir().unwrap();
+    let mock = Mock::new(1, 0);
+    mock.data.lock().unwrap().active = true;
+    let engine = fixture(&mock, Storage::new(root.path().to_owned()).unwrap()).await;
+    let mut progress = serde_json::from_value(anniversary_page()).unwrap();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    let stop = Notify::new();
+    let fail = async {
+        while mock.data.lock().unwrap().claims.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        finished.send(false).unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        engine.monitor_daily_acceleration_claim(&mut progress, done, &stop, false),
+        fail
+    );
+    result.unwrap();
+    assert_eq!(mock.data.lock().unwrap().claims_while_active, [true]);
+}
+
+#[tokio::test]
 async fn anniversary_uses_all_tickets_after_daily_task_is_done_unless_unselected() {
     for (draw, tickets) in [(true, 3), (false, 3), (true, 0)] {
         let root = tempfile::tempdir().unwrap();

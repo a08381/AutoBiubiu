@@ -12,9 +12,10 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 const EVENT_LOG: &str = "events.jsonl";
 const EVENT_ARCHIVE: &str = "events.1.jsonl";
 const EVENT_FILE_LIMIT: u64 = 5 * 1024 * 1024;
-const MIGRATION_FILES: [&str; 7] = [
+const MIGRATION_FILES: [&str; 8] = [
     "activities.json",
     "mappings.json",
+    "run-history.json",
     "run.json",
     EVENT_ARCHIVE,
     EVENT_LOG,

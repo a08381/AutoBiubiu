@@ -163,6 +163,22 @@
       report.anniversary = !!anniversary?.querySelector('button:disabled') && !anniversary.querySelector('.anniversary-task');
     }
 
+    click('.nav-rail button[title="时长趋势"]');
+    const aligned = (count) => {
+      const plots = document.querySelectorAll('.trend-plot');
+      return plots.length === 2 && [...plots].every((plot) => {
+        const bars = plot.querySelectorAll('.trend-bar');
+        const labels = plot.querySelectorAll('.trend-labels span');
+        const left = plot.querySelector('svg').getBoundingClientRect().left;
+        return bars.length === count && labels.length === count && [...bars].every((bar, index) => {
+          const label = labels[index].getBoundingClientRect();
+          return Math.abs(left + bar.x.baseVal.value + bar.width.baseVal.value / 2 - label.left - label.width / 2) < 1;
+        });
+      });
+    };
+    if (!await waitFor(() => aligned(14))) throw new Error('按天趋势图标签错位');
+    click('.trend-toolbar button:last-child');
+    if (!await waitFor(() => aligned(12))) throw new Error('按周趋势图标签错位');
     click('.nav-rail button[title="我的奖励"]');
     const rewardsPage = await waitFor(() => document.querySelector('#page-title')?.textContent === '我的奖励');
     const rewardsShutdown = document.querySelector('[aria-label="自动关机提示"]') === shutdownBanner;
@@ -225,10 +241,12 @@
     const exitLabel = await waitFor(() => document.querySelector('.window-close[aria-label="退出应用"]'));
     const scanning = () => document.querySelector('.statusbar-message')?.textContent.includes('正在刷新活动…');
     const translated = await waitFor(scanning);
+    const lockedDuringScan = shutdownSwitch.disabled && [...document.querySelectorAll('.close-options button')].every(button => button.disabled);
+    await waitFor(() => !scanning() && !shutdownSwitch.disabled);
     click('.close-options button:first-child');
     const trayLabel = await waitFor(() => document.querySelector('.window-close[aria-label="关闭到托盘"]'));
     report.operationLabel = !!translated && !!(await waitFor(() => !scanning()));
-    report.appSettings = !!rolledBack && !afterFailure.appSettings.shutdownAfterCompletion && !!exitLabel && !!trayLabel;
+    report.appSettings = lockedDuringScan && !!rolledBack && !afterFailure.appSettings.shutdownAfterCompletion && !!exitLabel && !!trayLabel;
     const savedTheme = localStorage.getItem('autobiubiu-theme');
     try {
       click('.theme-options button:nth-child(2)');
